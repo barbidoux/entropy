@@ -378,6 +378,63 @@ def _box_surface(
 
 
 @wp.func
+def _deep_inside(p: wp.vec3, lo: wp.vec3, hi: wp.vec3, reach: float) -> bool:
+    """Whether a sphere of radius `reach` about p is inside the tank cavity [lo, hi]'s
+    column, above its floor and clear of its four walls (its top is open)."""
+    return (
+        p[0] - reach >= lo[0]
+        and p[0] + reach <= hi[0]
+        and p[1] - reach >= lo[1]
+        and p[1] + reach <= hi[1]
+        and p[2] - reach >= lo[2]
+    )
+
+
+@wp.func
+def _far_from_solids(
+    start: wp.vec3,
+    centre: wp.vec3,
+    bound: float,
+    box_centres: wp.array(dtype=wp.vec3),
+    box_halves: wp.array(dtype=wp.vec3),
+    tank_lows: wp.array(dtype=wp.vec3),
+    tank_highs: wp.array(dtype=wp.vec3),
+    tank_walls: wp.array(dtype=float),
+    plane_points: wp.array(dtype=wp.vec3),
+    plane_normals: wp.array(dtype=wp.vec3),
+) -> bool:
+    """Whether a body whose centre moves from `start` to `centre` this substep, inside a
+    sphere of radius `bound`, can come within `TOUCH_M` of no static solid: then its
+    static solve finds nothing, and is skipped (#90: in a pile of 5,000 bodies, most
+    touch neither floor nor wall). Every sample lies inside the sphere, so its path lies
+    within the bound of the centre's: a half-space must be farther than the bound plus
+    `TOUCH_M` from the centre, a box's box grown by them must not meet the centre's path
+    (`_plane` gives a box's plane only to a path that meets it), and a tank's outer box
+    likewise, unless the sphere stays inside its cavity, clear of its floor and walls,
+    at both ends of the path (`_plane` then gives the inner planes only)."""
+    reach = bound + TOUCH_M
+    for c in range(plane_points.shape[0]):
+        n = plane_normals[c]
+        if reach + wp.dot(plane_points[c], n) - wp.dot(centre, n) > 0.0:
+            return False
+    grow = wp.vec3(reach, reach, reach)
+    for b in range(box_centres.shape[0]):
+        lo = box_centres[b] - box_halves[b]
+        hi = box_centres[b] + box_halves[b]
+        if _crosses(start, centre, lo - grow, hi + grow):
+            return False
+    for t in range(tank_lows.shape[0]):
+        lo = tank_lows[t]
+        hi = tank_highs[t]
+        olo = _solid._outer_lo(lo, tank_walls[t])
+        ohi = _solid._outer_hi(hi, tank_walls[t])
+        if _crosses(start, centre, olo - grow, ohi + grow):  # noqa: SIM102 (Warp)
+            if not (_deep_inside(start, lo, hi, reach) and _deep_inside(centre, lo, hi, reach)):
+                return False
+    return True
+
+
+@wp.func
 def _plane(
     c: int,
     start: wp.vec3,
@@ -669,8 +726,12 @@ def solve_static(
         patch_clamped[STATIC_PATCHES * i + s] = 0
     if asleep[i] == 1:  # frozen, resting where it fell asleep (ADR 0033)
         return
+    far = _far_from_solids(x0, x, bounds_m[i], box_centres, box_halves, tank_lows, tank_highs,
+                           tank_walls, plane_points, plane_normals)  # fmt: skip
     candidates = plane_points.shape[0] + box_centres.shape[0] + 6 * tank_lows.shape[0]
     count = _samples(shape, size)
+    if far:
+        count = 0  # nothing in reach: no sample, no static box's edge (#90)
     for step in range(count):
         sample = _sample(shape, size, _order(shape, count, step), signs)
         local = wp.vec3(sample[0], sample[1], sample[2])
@@ -709,7 +770,7 @@ def solve_static(
     turn_axes = wp.quat_to_matrix(q)
     if shape == 0:
         spacing = 0.5 * wp.min(size[0], wp.min(size[1], size[2]))
-    if shape != 1:
+    if shape != 1 and not far:
         for b in range(box_centres.shape[0]):
             centre_b = box_centres[b]
             half = box_halves[b]
