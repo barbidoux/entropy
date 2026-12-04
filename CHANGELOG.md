@@ -415,6 +415,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Rigid bodies run faster with the same physics (#90, ADR 0034; #90 stays open).
+  - 5,000 bodies falling into the Room: 8.8 ms of GPU time per 1/30 s frame, 9.2 ms in
+    the pile they make, 0.84 ms on the host, against 35.9, 38.3 and 6.6 ms before
+    (unofficial). SPEC 3 allows 3 ms: the rigid row is marked at risk, and the budget is
+    Matt's decision. A frame has a floor of about 4.4 ms (500 bodies).
+  - Each candidate pair is tested by its own thread, after a separating-axis test sets
+    aside the pairs apart; neighbours are looked up by one thread per grid cell; bodies
+    out of every static solid's reach skip the static solve; `predict` clears the
+    substep's counts.
+  - On CUDA each frame is captured once as a CUDA graph and replayed
+    (`RigidSetup.cuda_graphs`); the rigid kernels drop their gradient code.
+  - When the room for pairs runs out, which pairs are dropped depends on the GPU's
+    order; the two tests that limit the room check counts and bodies held awake, not
+    which pair.
+  - A `-m perf` benchmark of 5,000 bodies (`tests/perf/test_m2_rigid_5000.py`), red
+    until the budget is settled.
+  - Found on the way, not caused by it: a box overhanging a smaller one can tremble
+    forever and keep its pile awake (#104).
 - V-LIQ-03's delay of 0.25 against Table 2 has an accurate rationale in the spec, the
   test and the data file: Table 2's clock is a normalisation, not the heater current
   (which is Table 6's clock), and solvers that release the column at once lead it by
