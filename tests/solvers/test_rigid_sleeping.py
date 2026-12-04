@@ -4,6 +4,7 @@
 import math
 
 import numpy as np
+import pytest
 
 from entropy.solvers.rigid import Body, RigidSetup, RigidSolver, Shape
 from entropy.world.maps import Environment
@@ -282,21 +283,48 @@ def test_a_checkpoint_keeps_the_sleep_state() -> None:
     _run(solver, 0.25)
     saved = solver.checkpoint()
     assert not saved["sleep_asleep"].any() and saved["sleep_timer_s"].max() > 0.0
-    _run(solver, 2.0)
-    expected = solver.body_positions(), _asleep(solver)
-    assert expected[1].all()
+    expected = _sleepers_each_frame(solver, 2.0), solver.body_positions()
+    assert expected[0][-1] == 3
 
     solver.restore(saved)
-    _run(solver, 2.0)
 
-    np.testing.assert_array_equal(solver.body_positions(), expected[0])
-    np.testing.assert_array_equal(_asleep(solver), expected[1])
+    assert _sleepers_each_frame(solver, 2.0) == expected[0]
+    np.testing.assert_array_equal(solver.body_positions(), expected[1])
 
 
-def test_a_checkpoint_without_sleep_restores_everything_awake() -> None:
+def _sleepers_each_frame(solver: RigidSolver, seconds: float) -> list[int]:
+    """Steps `seconds` at 60 fps and returns the number of sleeping bodies after each frame."""
+    counts = []
+    for _ in range(round(seconds * 60)):
+        solver.step(1.0 / 60.0)
+        counts.append(int(_asleep(solver).sum()))
+    return counts
+
+
+def test_a_restore_lets_go_of_a_tool_s_hold(device: str) -> None:
+    """A tool holds an island back for the frame it acts in; a restore drops that hold with
+    the rest of the frame: a stack restored to the frame before it fell asleep, after a
+    tool set a velocity, falls asleep in the next frame as it did (#103's second review)."""
+    solver = _stack(device)
+    before = solver.checkpoint()
+    for _ in range(180):
+        solver.step(1.0 / 60.0)
+        if _asleep(solver).all():
+            break
+        before = solver.checkpoint()
+    assert _asleep(solver).all() and not before["sleep_asleep"].any()
+    solver.set_body_velocity(0, (0.0, 0.0, 0.0))
+
+    solver.restore(before)
+    solver.step(1.0 / 60.0)
+
+    assert _asleep(solver).all()
+
+
+def test_a_checkpoint_without_sleep_restores_everything_awake(device: str) -> None:
     """A checkpoint that carries no sleep state (an older save) restores every body awake,
     its quiet timer at 0."""
-    solver = _stack("cpu")
+    solver = _stack(device)
     _run(solver, 3.0)
     state = {k: v for k, v in solver.checkpoint().items() if not k.startswith("sleep_")}
 
@@ -374,20 +402,36 @@ def test_a_stack_a_tool_keeps_pushing_stays_awake_then_sleeps_whole(device: str)
     assert set(counts) <= {0, 2}
 
 
-def test_a_chain_of_a_thousand_bodies_is_one_island(device: str) -> None:
-    """The islands' union-find finds every root however deep the trees its parallel links
-    leave: on CUDA a chain of 1,000 bodies in contact links each to the one before at once,
-    and walks capped at 64 hops left 725 of them with a wrong root (#103's review). The
-    root is the island's smallest index (ADR 0033)."""
+def _links(order: str, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """The pairs (a < b) linking `n` bodies into one island, in the patch slots' order."""
+    if order == "chain from its far end":
+        k = np.arange(n - 2, 0, -1)  # (n-2, n-1), ..., (1, 2), then the ends (0, n-1)
+        return np.append(k, 0), np.append(k + 1, n - 1)
+    if order == "star on the last body":
+        return np.arange(n - 1), np.full(n - 1, n - 1)
+    shuffled = np.random.default_rng(5).permutation(n)  # a chain of shuffled indices
+    return np.minimum(shuffled[:-1], shuffled[1:]), np.maximum(shuffled[:-1], shuffled[1:])
+
+
+@pytest.mark.parametrize("order", ["chain from its far end", "star on the last body",
+                                   "shuffled chain"])  # fmt: skip
+def test_a_thousand_bodies_in_contact_are_one_island(device: str, order: str) -> None:
+    """The islands' union-find finds every root however its parallel links are ordered:
+    linked from its far end, a chain of 1,000 bodies builds a tree 999 deep, where walks
+    capped at 64 hops left wrong roots (#103's review); on CUDA, a star and a chain of
+    shuffled indices need a link to try again when another thread has just moved its
+    root (without retries, 999 and 995 wrong roots, #103's second review). The root is
+    the island's smallest index (ADR 0033)."""
     import warp as wp
 
     from entropy.solvers.rigid import _kernels as kernels
 
     n = 1000
+    a, b = _links(order, n)
     patches = kernels.Patches()
     patches.count = wp.array([n - 1], dtype=wp.int32, device=device)
-    patches.a = wp.array(np.arange(n - 1, dtype=np.int32), dtype=wp.int32, device=device)
-    patches.b = wp.array(np.arange(1, n, dtype=np.int32), dtype=wp.int32, device=device)
+    patches.a = wp.array(a.astype(np.int32), dtype=wp.int32, device=device)
+    patches.b = wp.array(b.astype(np.int32), dtype=wp.int32, device=device)
     for name, dtype in (("impulse", float), ("moment", wp.vec3), ("normal", wp.vec3),
                         ("spread", wp.mat33)):  # fmt: skip
         setattr(patches, name, wp.zeros(n - 1, dtype=dtype, device=device))
@@ -498,13 +542,13 @@ def test_a_pair_lost_for_want_of_room_holds_its_island_awake(device: str) -> Non
     assert not _asleep(solver).any()
 
 
-def test_a_sleeping_checkpoint_restored_with_sleeping_off_wakes_everything() -> None:
+def test_a_sleeping_checkpoint_restored_with_sleeping_off_wakes_everything(device: str) -> None:
     """A checkpoint of a sleeping stack restored into a solver with sleeping off restores
     every body awake: frozen there, nothing would ever wake it (#103's review)."""
-    asleep = _stack("cpu")
+    asleep = _stack(device)
     _run(asleep, 2.0)
     assert _asleep(asleep).all()
-    awake = _stack("cpu", sleeping=False)
+    awake = _stack(device, sleeping=False)
     state = asleep.checkpoint()
     state["velocities_m_per_s"][2] = (1.0, 0.0, 0.0)  # the top box given a push
 

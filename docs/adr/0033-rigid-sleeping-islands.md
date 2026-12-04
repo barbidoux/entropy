@@ -69,8 +69,8 @@ Matt decided (2026-11-28) that a pile still sliding very slowly, a few centimetr
   it, whichever index it has (a pair with a sleeper starts with no anchor). Sleeping
   bodies stay in the hash grid, so awake bodies find them.
 - **A world all asleep stands still.** When every body sleeps and nothing has touched
-  them since the last step (no body added, no tool, no restore), a step runs no substep
-  at all.
+  them since the last step (no body added, no tool), a step runs no substep at all; a
+  checkpoint restored with every body asleep stands still the same way.
 - **Waking:**
   - **Contact:** when `detect` finds an awake body touching a sleeping one, it marks the
     sleeper's island, and a kernel run before the pairs are solved wakes every body of
@@ -89,7 +89,8 @@ Matt decided (2026-11-28) that a pile still sliding very slowly, a few centimetr
   run with it on, and V-RB-05 runs both ways.
 - **Sleep is state.** Each body's sleep flag, quiet timer, island root and last pose go
   into checkpoints (`sleep_*`) and NaN dumps (as they were before the frame); a
-  checkpoint or dump without them restores every body awake, its timer at 0.
+  checkpoint or dump without them, or one restored into a solver with sleeping off,
+  restores every body awake, its timer at 0. A restore drops a tool's hold on the frame.
 - **The count:** `diagnostics()["sleeping"]`, counted in the frame's sleep kernel and
   read with the rest of the status, without waiting. The HUD shows "N corps, dont M
   endormis" once the game runs rigid bodies (the spawner, #93); #89 provides the line.
@@ -103,8 +104,8 @@ Written first, each seen failing where it tests new behaviour (`test_rigid_sleep
   its positions and orientations do not change at all over 10 s, and the solver reports
   no contacts.
 - Nothing sleeps in zero gravity (no static support); a box sliding at 0.2 m/s and a
-  ball rolling at 0.5 m/s stay awake; V-RB-03 passes with sleeping on; with sleeping off
-  nothing sleeps.
+  ball rolling at 0.5 m/s stay awake; V-RB-03 passes with sleeping on and off; with
+  sleeping off nothing sleeps.
 - Forty boxes of random sizes dropped into a pile all sleep within 15 s (Matt's
   decision: the slow creep is frozen).
 - A box dropped 0.5 m on a sleeping stack wakes it whole in the frame of the contact; the
@@ -116,8 +117,16 @@ Written first, each seen failing where it tests new behaviour (`test_rigid_sleep
 - A stack a tool keeps pushing stays awake, then sleeps whole; `set_body_velocity`
   wakes a whole island; `wake_in_box` wakes the islands it meets and no other.
 - A world all asleep runs no substep until a body is added, which falls and wakes it.
-- A checkpoint keeps the sleep state bit for bit; one without it restores everything
-  awake; a dump replays a frame with sleeping bodies.
+- A checkpoint keeps the sleep state bit for bit, the stack falling asleep in the same
+  frame; one without it, or restored with sleeping off, restores everything awake; a
+  restore drops a tool's hold; a dump replays a frame with sleeping bodies.
+- Added after #103's two reviews, each seen failing against the mistake it guards:
+  1,000 bodies linked as a chain from its far end, a star and a chain of shuffled
+  indices are one island (deep trees, links that must retry on CUDA); a sleeping stack
+  beside an awake body wakes whole (its kept root); a stack on a slope woken often
+  keeps its anchors; a world all asleep runs again after a restore or a wake; bodies
+  added after a restore start awake; a pair dropped for want of room holds its island
+  awake; a woken body's timer starts again.
 - The HUD's note: "5,000 corps, dont 4,200 endormis".
 - Every test runs on CPU and CUDA except the bit-for-bit ones (CPU).
 
