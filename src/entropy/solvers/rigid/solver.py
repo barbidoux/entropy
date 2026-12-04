@@ -116,6 +116,9 @@ sleeps, how long it has been quiet, its island's root, and its pose at the last 
 PAIRS_PER_BODY = 16
 """Room for pairs of bodies in contact, per body by default: a box in a pile touches up
 to about 10 others."""
+CANDIDATES_PER_PAIR = 2
+"""Room for pairs whose bounding spheres meet, per pair of bodies in contact (#90); past
+it a pair is dropped and counted as a pair past `max_pairs` is."""
 _BOX_SIGNS = np.array(
     [[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
     + [[0, sy, sz] for sy in (-1, 1) for sz in (-1, 1)]
@@ -153,6 +156,11 @@ class RigidSetup:
     sleeping: bool = True
     """Whether bodies at rest sleep in islands (ADR 0033). The tests of the contact and
     friction physics turn it off, so a stack asleep cannot pass them trivially."""
+    cuda_graphs: bool = True
+    """On CUDA, whether each frame's work is captured once as a CUDA graph and replayed
+    (SPEC 3: solver loops launch from graphs; #90: launched kernel by kernel, a frame of
+    5,000 bodies cost 6.6 ms of Python). Off, it is launched kernel by kernel, as on the
+    CPU: for tests and per-kernel profiles."""
 
     def __post_init__(self) -> None:
         if self.max_bodies <= 0:
@@ -314,6 +322,13 @@ class RigidSolver:
         patches.anchor = wp.zeros(capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         patches.clamped = wp.zeros(capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         self._patches = patches
+        # The pairs whose bounding spheres meet, each tested by its own thread (#90).
+        candidates = _k.Candidates()
+        candidates.count = wp.zeros(1, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        candidates.owner = wp.zeros(CANDIDATES_PER_PAIR * capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        candidates.other = wp.zeros(CANDIDATES_PER_PAIR * capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        candidates.rows = wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        self._candidates = candidates
         # Friction anchors (ADR 0032): the pairs' table is written again each substep from
         # the last one's, so there are two; the static solids' are kept in place.
         self._pair_anchors = _anchors(PAIRS_PER_BODY * n, device)
@@ -370,6 +385,9 @@ class RigidSolver:
         self._last_dt_s = 0.0
         self._timer: Any = None
         self._changed = True  # bodies or their state changed since the last step's status
+        # Frames captured as CUDA graphs (#90), by (bodies, substeps, substep, reach); None
+        # marks a key run once launched, to be captured the next time.
+        self._graphs: dict[tuple, Any] = {}
         self._diagnostics = {
             "bodies": 0,
             "substeps": 0,
@@ -401,24 +419,10 @@ class RigidSolver:
             self._last_dt_s = dt_s
             return
         with self._stage("rigid bodies (CUDA)"):
-            for name, _ in _STATE:
-                if count:
-                    wp.copy(self._before[name], self._state[name], count=count)
-            for name, _ in _SLEEP:
-                if count:
-                    wp.copy(self._sleep_before[name], self._sleep[name], count=count)
-            for (_, table, rows), before in zip(
-                self._anchor_tables(), self._anchors_before, strict=True
-            ):
-                for name, _ in _ANCHOR_FIELDS:
-                    if count:
-                        wp.copy(getattr(before, name), getattr(table, name), count=count * rows)
-            self._overflows.zero_()  # the HUD shows the last step's
-            if count:
-                for _ in range(n):
-                    self._substep(h, wp.vec3(*setup.gravity_m_per_s2))
-                if setup.sleeping:
-                    self._sleep_step(dt_s)
+            if count and setup.cuda_graphs and wp.get_device(self._device).is_cuda:
+                self._replay(n, h, dt_s)
+            else:
+                self._frame(n, h, dt_s)
         self._diagnostics["substeps"] = n
         self._last_dt_s = dt_s
         self._changed = False
@@ -569,6 +573,10 @@ class RigidSolver:
                   device=self._device)  # fmt: skip
         self._wake_marked()
 
+    def graph_count(self) -> int:
+        """How many frames' CUDA graphs the solver keeps (#90)."""
+        return sum(graph is not None for graph in self._graphs.values())
+
     def body_count(self) -> int:
         return self._count
 
@@ -619,7 +627,61 @@ class RigidSolver:
     def _stage(self, name: str):
         return self._timer.stage(name) if self._timer is not None else nullcontext()
 
-    def _substep(self, h: float, gravity: wp.vec3) -> None:
+    def _frame(self, n: int, h: float, dt_s: float) -> None:
+        """A frame's work on the device: the state it starts from, kept for a NaN dump,
+        then `n` substeps of `h` seconds and the islands' sleep (ADR 0033)."""
+        count, setup = self._count, self._require_setup()
+        for name, _ in _STATE:
+            if count:
+                wp.copy(self._before[name], self._state[name], count=count)
+        for name, _ in _SLEEP:
+            if count:
+                wp.copy(self._sleep_before[name], self._sleep[name], count=count)
+        for (_, table, rows), before in zip(
+            self._anchor_tables(), self._anchors_before, strict=True
+        ):
+            for name, _ in _ANCHOR_FIELDS:
+                if count:
+                    wp.copy(getattr(before, name), getattr(table, name), count=count * rows)
+        self._overflows.zero_()  # the HUD shows the last step's
+        if count:
+            # Each substep writes the pairs' anchors from the last one's: the tables take
+            # turns, and a frame of an odd number of substeps copies the last back, so
+            # every frame starts from `_pair_anchors` (and replays the same, #90).
+            tables = (self._pair_anchors, self._spare_anchors)
+            for k in range(n):
+                self._substep(h, wp.vec3(*setup.gravity_m_per_s2), tables[k % 2],
+                              tables[(k + 1) % 2])  # fmt: skip
+            if n % 2:
+                rows = count * PAIRS_PER_BODY
+                for name, _ in _ANCHOR_FIELDS:
+                    wp.copy(getattr(tables[0], name), getattr(tables[1], name), count=rows)
+            if setup.sleeping:
+                self._sleep_step(dt_s)
+
+    def _replay(self, n: int, h: float, dt_s: float) -> None:
+        """`_frame` on CUDA, from a graph (#90). A frame is captured the second time its
+        key comes (the first runs launched: it loads the kernels and the hash grid's
+        memory), then replayed; the key holds what the frame's launches take by value.
+        Graphs are kept for the current bodies, substep and reach only."""
+        key = (self._count, n, h, self._max_bound_m)
+        if any(k != key for k in self._graphs):
+            self._graphs.clear()  # bodies added or removed, or another frame rate
+        graph = self._graphs.get(key)
+        if graph is not None:
+            wp.capture_launch(graph)
+            return
+        if key not in self._graphs:
+            self._graphs[key] = None
+            self._frame(n, h, dt_s)
+            return
+        with wp.ScopedCapture(device=self._device) as capture:
+            self._frame(n, h, dt_s)
+        assert capture.graph is not None
+        self._graphs[key] = capture.graph
+        wp.capture_launch(capture.graph)
+
+    def _substep(self, h: float, gravity: wp.vec3, previous: Any, anchors: Any) -> None:
         """Predict; solve each pair of bodies by its own thread, the pairs in parallel, then
         each body's contacts with the static solids by its own thread (ADR 0031); recover
         the velocities; then the velocity pass, the static patches first."""
@@ -634,28 +696,35 @@ class RigidSolver:
         properties = self._properties
         masses, inertia = properties["masses_kg"], properties["inertia_kg_m2"]
         before = [self._velocity_before_m_per_s, self._angular_before_rad_per_s]
-        wp.copy(before[0], velocities[0], count=count)
-        wp.copy(before[1], velocities[1], count=count)
         asleep = self._sleep["asleep"]
-        wp.launch(_k.predict, dim=count,
-                  inputs=[*state, inertia, gravity, h, *increments, asleep],
-                  device=device)  # fmt: skip
         patches = self._patches
-        self._contact_count.zero_()
-        self._static_contacts.zero_()
-        patches.count.zero_()
-        patches.per_body.zero_()
-        self._wake.zero_()
-        self._grid.build(positions[:count], max(2.0 * self._max_bound_m, 1e-3))
+        candidates = self._candidates
+        counters = _k.Counters()
+        counters.contacts = self._contact_count
+        counters.static_contacts = self._static_contacts
+        counters.patches = patches.count
+        counters.candidates = candidates.count
+        wp.launch(_k.predict, dim=count,
+                  inputs=[*state, inertia, gravity, h, *increments, asleep, *before,
+                          patches.per_body, self._wake, self._bouncing, counters],
+                  device=device)  # fmt: skip
+        cell_m = max(_k.CELL_SPAN * self._max_bound_m, 1e-3)
+        self._grid.build(positions[:count], cell_m)
         shapes, sizes = properties["shapes"], properties["sizes_m"]
-        self._pair_anchors, self._spare_anchors = self._spare_anchors, self._pair_anchors
         wp.launch(
-            _k.detect,
-            dim=count,
-            inputs=[self._grid.id, positions, orientations, shapes, sizes, properties["bounds_m"],
-                    self._max_bound_m, self._signs, self._overflows, patches,
-                    self._spare_anchors, self._pair_anchors, PAIRS_PER_BODY, asleep, self._held,
-                    self._sleep["root"], self._wake],
+            _k.find_candidates,
+            dim=count * _k.CELLS_PER_BODY,
+            inputs=[self._grid.id, cell_m, positions, properties["bounds_m"], self._max_bound_m,
+                    self._overflows, candidates, previous, anchors,
+                    PAIRS_PER_BODY, asleep, self._held],
+            device=device,
+        )  # fmt: skip
+        wp.launch(
+            _k.test_candidates,
+            dim=candidates.owner.shape[0],
+            inputs=[positions, orientations, shapes, sizes, self._signs, self._overflows,
+                    patches, candidates, previous, anchors,
+                    PAIRS_PER_BODY, asleep, self._held, self._sleep["root"], self._wake],
             device=device,
         )  # fmt: skip
         self._wake_marked()  # a sleeper an awake body touches wakes before the pairs are solved
@@ -666,7 +735,7 @@ class RigidSolver:
             inputs=[patches, positions, orientations, shapes, sizes, masses, inertia, self._signs,
                     self._displacement, self._turn, properties["static_friction"],
                     properties["dynamic_friction"], gravity, self._contact_count, *corrections,
-                    self._pair_anchors],
+                    anchors],
             device=device,
         )  # fmt: skip
         wp.launch(_k.apply_corrections, dim=count,
@@ -690,7 +759,6 @@ class RigidSolver:
                           slow, h, self._kinetic_j],
                   device=device)  # fmt: skip
         kicks = [self._kick_m_per_s, self._twist_rad_per_s]
-        self._bouncing.zero_()
         wp.launch(_k.count_bouncing, dim=patches.a.shape[0],
                   inputs=[patches, positions, *before, properties["restitution"], slow,
                           self._bouncing],

@@ -496,3 +496,127 @@ def test_the_simulation_paces_the_rigid_solver_with_the_liquid_s_advance() -> No
 
     assert advance == pytest.approx(1.0 / 30.0)
     assert solver.diagnostics()["substeps"] == 16
+
+
+def _graph_scene(device: str, graphs: bool) -> RigidSolver:
+    """Three boxes stacked on a floor, μ = 0.5, and a box sliding past them."""
+    from entropy.world.sdf import HalfSpace, Solids
+
+    floor = Solids((HalfSpace((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),)).to_device(device)
+    solver = RigidSolver.create(
+        RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=8, solids=floor, static_friction=0.5,
+                   dynamic_friction=0.5, sleeping=False, cuda_graphs=graphs),
+        device,
+    )  # fmt: skip
+    solver.add_bodies([_box(position_m=(0.0, 0.0, 0.1 + 0.2 * k), static_friction=0.5,
+                            dynamic_friction=0.5) for k in range(3)])  # fmt: skip
+    solver.add_bodies([_box(position_m=(1.0, 0.0, 0.1), velocity_m_per_s=(1.5, 0.0, 0.0),
+                            static_friction=0.5, dynamic_friction=0.5)])  # fmt: skip
+    return solver
+
+
+def test_frames_replayed_as_cuda_graphs_move_the_bodies_as_launched_ones(device: str) -> None:
+    """On CUDA each frame's work is captured once as a graph and replayed (#90: launched
+    kernel by kernel, 5,000 bodies cost 6.6 ms of Python a frame). Replayed frames move
+    the bodies as frames launched kernel by kernel do: through a change of frame rate (an
+    odd number of substeps swaps the friction anchors' tables an odd number of times), a
+    body added (a new count) and a restore, within 0.1 mm (the GPU's atomic sums are
+    added in any order)."""
+    solvers = [_graph_scene(device, graphs) for graphs in (False, True)]
+    for solver in solvers:
+        for _ in range(20):
+            solver.step(1.0 / 30.0)  # 16 substeps
+        for _ in range(20):
+            solver.step(1.0 / 45.0)  # 11 substeps
+        solver.add_bodies([_box(position_m=(0.0, 0.0, 1.5))])
+        saved = solver.checkpoint()
+        for _ in range(30):
+            solver.step(1.0 / 30.0)
+        solver.restore(saved)
+        for _ in range(30):
+            solver.step(1.0 / 30.0)
+
+    launched, replayed = (s.body_positions() for s in solvers)
+    assert np.abs(replayed - launched).max() <= 1e-4
+    assert replayed[4, 2] < 0.8  # the added box fell onto the stack
+    assert solvers[1].graph_count() == (1 if device.startswith("cuda") else 0)
+
+
+def test_a_solver_keeps_graphs_for_its_current_bodies_only(device: str) -> None:
+    """Graphs are kept for the current number of bodies only: a spawner adding bodies one
+    by one does not pile up graphs (each holds its kernels' arguments)."""
+    solver = _graph_scene(device, graphs=True)
+    for _ in range(4):
+        solver.add_bodies([_box(position_m=(3.0, 0.0, 1.0))])
+        for _ in range(3):
+            solver.step(1.0 / 30.0)
+
+    assert solver.graph_count() == (1 if device.startswith("cuda") else 0)
+
+
+def _sliding_pair(device: str, graphs: bool) -> RigidSolver:
+    """A box sliding at 1 m/s across a heavy plank on a frictionless floor, μ = 0.5
+    between them: their pair's friction anchor is set again each substep."""
+    from entropy.world.sdf import HalfSpace, Solids
+
+    floor = Solids((HalfSpace((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),)).to_device(device)
+    solver = RigidSolver.create(
+        RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=4, solids=floor, sleeping=False,
+                   cuda_graphs=graphs),
+        device,
+    )  # fmt: skip
+    solver.add_bodies([
+        Body(Shape.BOX, (2.0, 0.5, 0.05), 5000.0, position_m=(0.0, 0.0, 0.05),
+             static_friction=0.5, dynamic_friction=0.5),
+        Body(Shape.BOX, (0.1, 0.1, 0.1), 600.0, position_m=(-1.5, 0.0, 0.2),
+             velocity_m_per_s=(1.0, 0.0, 0.0), static_friction=0.5, dynamic_friction=0.5),
+    ])  # fmt: skip
+    return solver
+
+
+def test_replayed_frames_of_an_odd_number_of_substeps_keep_the_friction_anchors(
+    device: str,
+) -> None:
+    """At 45 fps a frame has 11 substeps, so its pairs' friction anchors end in the other
+    table than they started in, and are copied back: every frame, launched or replayed,
+    starts from the same table (#90). A box sliding across a plank, one pair, moves the
+    same way replayed or launched, and their checkpoints hold the same anchors."""
+    states = []
+    for graphs in (False, True):
+        solver = _sliding_pair(device, graphs)
+        for _ in range(30):
+            solver.step(1.0 / 45.0)
+        states.append(solver.checkpoint())
+
+    launched, replayed = states
+    for key in ("positions_m", "pair_anchor_offset_a_m", "pair_anchor_offset_b_m"):
+        np.testing.assert_allclose(replayed[key], launched[key], rtol=0.0, atol=1e-6)
+
+
+def test_friction_anchors_carry_over_frames_of_one_substep(device: str) -> None:
+    """A frame of an odd number of substeps ends with its pairs' friction anchors in the
+    spare table and copies them back (#90). At 480 fps every frame is one substep: two
+    boxes stacked on an incline 1° below the friction angle (μ = 0.5) move by under 1 mm
+    in 3 s, held by anchors carried from frame to frame."""
+    from entropy.world.sdf import HalfSpace, Solids
+
+    theta = math.atan(0.5) - math.radians(1.0)
+    normal = np.array([0.0, -math.sin(theta), math.cos(theta)])
+    slope = Solids((HalfSpace((0.0, 0.0, 0.0), tuple(normal)),)).to_device(device)
+    solver = RigidSolver.create(
+        RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=4, solids=slope, static_friction=0.5,
+                   dynamic_friction=0.5, sleeping=False),
+        device,
+    )  # fmt: skip
+    tilt = (math.sin(theta / 2.0), 0.0, 0.0, math.cos(theta / 2.0))
+    solver.add_bodies([Body(Shape.BOX, (0.1, 0.1, 0.1), 600.0, position_m=tuple(h * normal),
+                            orientation=tilt, static_friction=0.5, dynamic_friction=0.5)
+                       for h in (0.1, 0.3)])  # fmt: skip
+    for _ in range(48):
+        solver.step(1.0 / 480.0)  # settles
+    settled = solver.body_positions().copy()
+
+    for _ in range(3 * 480):
+        solver.step(1.0 / 480.0)
+
+    assert np.linalg.norm(solver.body_positions() - settled, axis=1).max() < 1e-3

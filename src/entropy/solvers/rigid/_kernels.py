@@ -11,6 +11,11 @@ import warp as wp
 
 from entropy.fields import _solid_kernels as _solid
 
+# No gradients: nothing differentiates the rigid bodies, and without the adjoint code Warp
+# writes by default the module is a third the size to compile (#90: 25,000 lines of CUDA
+# instead of 75,000; the frame's time is the same).
+wp.set_module_options({"enable_backward": False})
+
 GYROSCOPIC_ITERATIONS = 4
 """Fixed-point iterations of the implicit midpoint rule for the gyroscopic torque."""
 GYROSCOPIC_PIECE_RAD = wp.constant(0.2)
@@ -71,6 +76,17 @@ def _gyroscopic(w_body: wp.vec3, inertia: wp.vec3, dt_s: float) -> wp.vec3:
     return w
 
 
+@wp.struct
+class Counters:
+    """A substep's counts, one entry each: contacts between bodies, contacts with the
+    static solids, patches and candidate pairs (`predict` clears them)."""
+
+    contacts: wp.array(dtype=wp.int32)
+    static_contacts: wp.array(dtype=wp.int32)
+    patches: wp.array(dtype=wp.int32)
+    candidates: wp.array(dtype=wp.int32)
+
+
 @wp.kernel
 def predict(
     position_m: wp.array(dtype=wp.vec3),
@@ -84,14 +100,35 @@ def predict(
     turn: wp.array(dtype=wp.quat),
     rotated_rad: wp.array(dtype=wp.vec3),
     asleep: wp.array(dtype=wp.int32),
+    velocity_before_m_per_s: wp.array(dtype=wp.vec3),
+    angular_before_rad_per_s: wp.array(dtype=wp.vec3),
+    per_body: wp.array(dtype=wp.int32),
+    wake: wp.array(dtype=wp.int32),
+    bouncing: wp.array(dtype=wp.int32),
+    counters: Counters,
 ):
     """The first half of an XPBD substep (Müller et al. 2020): move every body with
     gravity and the gyroscopic torque, and keep the motion as increments: a displacement,
     a turn (the rotation, a quaternion) and the rotation vector it was made of.
     Constraints add their corrections to all three; `recover` turns them into the
     velocities, not the difference of two nearby positions or orientations, which
-    float32 does not keep exact (ADR 0030). A sleeping body does not move (ADR 0033)."""
+    float32 does not keep exact (ADR 0030). A sleeping body does not move (ADR 0033).
+
+    It also starts the substep's bookkeeping, which would otherwise take a copy or a
+    clear of its own each (#90: a frame replayed nine fewer of them a substep): each
+    body's velocities before the substep, its counts of patches, of patches that bounce
+    and its island's mark to wake cleared, and thread 0 clears the `Counters`."""
     i = wp.tid()
+    velocity_before_m_per_s[i] = velocity_m_per_s[i]
+    angular_before_rad_per_s[i] = angular_velocity_rad_per_s[i]
+    per_body[i] = 0
+    wake[i] = 0
+    bouncing[i] = 0
+    if i == 0:
+        counters.contacts[0] = 0
+        counters.static_contacts[0] = 0
+        counters.patches[0] = 0
+        counters.candidates[0] = 0
     if asleep[i] == 1:
         displacement_m[i] = wp.vec3(0.0, 0.0, 0.0)
         turn[i] = wp.quat_identity()
@@ -375,6 +412,63 @@ def _box_surface(
         return wp.vec4(0.0, 0.0, 0.0, 0.0)
     n = outside / distance
     return wp.vec4(n[0], n[1], n[2], distance)
+
+
+@wp.func
+def _deep_inside(p: wp.vec3, lo: wp.vec3, hi: wp.vec3, reach: float) -> bool:
+    """Whether a sphere of radius `reach` about p is inside the tank cavity [lo, hi]'s
+    column, above its floor and clear of its four walls (its top is open)."""
+    return (
+        p[0] - reach >= lo[0]
+        and p[0] + reach <= hi[0]
+        and p[1] - reach >= lo[1]
+        and p[1] + reach <= hi[1]
+        and p[2] - reach >= lo[2]
+    )
+
+
+@wp.func
+def _far_from_solids(
+    start: wp.vec3,
+    centre: wp.vec3,
+    bound: float,
+    box_centres: wp.array(dtype=wp.vec3),
+    box_halves: wp.array(dtype=wp.vec3),
+    tank_lows: wp.array(dtype=wp.vec3),
+    tank_highs: wp.array(dtype=wp.vec3),
+    tank_walls: wp.array(dtype=float),
+    plane_points: wp.array(dtype=wp.vec3),
+    plane_normals: wp.array(dtype=wp.vec3),
+) -> bool:
+    """Whether a body whose centre moves from `start` to `centre` this substep, inside a
+    sphere of radius `bound`, can come within `TOUCH_M` of no static solid: then its
+    static solve finds nothing, and is skipped (#90: in a pile of 5,000 bodies, most
+    touch neither floor nor wall). Every sample lies inside the sphere, so its path lies
+    within the bound of the centre's: a half-space must be farther than the bound plus
+    `TOUCH_M` from the centre, a box's box grown by them must not meet the centre's path
+    (`_plane` gives a box's plane only to a path that meets it), and a tank's outer box
+    likewise, unless the sphere stays inside its cavity, clear of its floor and walls,
+    at both ends of the path (`_plane` then gives the inner planes only)."""
+    reach = bound + TOUCH_M
+    for c in range(plane_points.shape[0]):
+        n = plane_normals[c]
+        if reach + wp.dot(plane_points[c], n) - wp.dot(centre, n) > 0.0:
+            return False
+    grow = wp.vec3(reach, reach, reach)
+    for b in range(box_centres.shape[0]):
+        lo = box_centres[b] - box_halves[b]
+        hi = box_centres[b] + box_halves[b]
+        if _crosses(start, centre, lo - grow, hi + grow):
+            return False
+    for t in range(tank_lows.shape[0]):
+        lo = tank_lows[t]
+        hi = tank_highs[t]
+        olo = _solid._outer_lo(lo, tank_walls[t])
+        ohi = _solid._outer_hi(hi, tank_walls[t])
+        if _crosses(start, centre, olo - grow, ohi + grow):  # noqa: SIM102 (Warp)
+            if not (_deep_inside(start, lo, hi, reach) and _deep_inside(centre, lo, hi, reach)):
+                return False
+    return True
 
 
 @wp.func
@@ -669,8 +763,12 @@ def solve_static(
         patch_clamped[STATIC_PATCHES * i + s] = 0
     if asleep[i] == 1:  # frozen, resting where it fell asleep (ADR 0033)
         return
+    far = _far_from_solids(x0, x, bounds_m[i], box_centres, box_halves, tank_lows, tank_highs,
+                           tank_walls, plane_points, plane_normals)  # fmt: skip
     candidates = plane_points.shape[0] + box_centres.shape[0] + 6 * tank_lows.shape[0]
     count = _samples(shape, size)
+    if far:
+        count = 0  # nothing in reach: no sample, no static box's edge (#90)
     for step in range(count):
         sample = _sample(shape, size, _order(shape, count, step), signs)
         local = wp.vec3(sample[0], sample[1], sample[2])
@@ -709,7 +807,7 @@ def solve_static(
     turn_axes = wp.quat_to_matrix(q)
     if shape == 0:
         spacing = 0.5 * wp.min(size[0], wp.min(size[1], size[2]))
-    if shape != 1:
+    if shape != 1 and not far:
         for b in range(box_centres.shape[0]):
             centre_b = box_centres[b]
             half = box_halves[b]
@@ -1044,6 +1142,56 @@ def _box_axis(
     return axis
 
 
+APART_M = wp.constant(1.0e-4)
+"""The gap along an axis past which `_apart` sets two bodies apart: far past the float32
+rounding of a position tens of metres out (about 2 µm at 30 m)."""
+
+
+@wp.func
+def _extent(shape: int, size: wp.vec3, axes: wp.mat33, direction: wp.vec3) -> float:
+    """How far a body reaches along a unit `direction` from its centre (m)."""
+    if shape == 0:
+        return _box_radius(axes, size, direction)
+    if shape == 1:
+        return size[0]
+    return size[0] + size[1] * wp.abs(wp.dot(_column(axes, 2), direction))
+
+
+@wp.func
+def _apart(
+    xa: wp.vec3,
+    qa: wp.quat,
+    shape_a: int,
+    size_a: wp.vec3,
+    xb: wp.vec3,
+    qb: wp.quat,
+    shape_b: int,
+    size_b: wp.vec3,
+) -> bool:
+    """Whether bodies a and b lie more than `APART_M` apart along one of the axes of
+    separation (each body's three axes, their nine cross products, the line between
+    their centres). Every sample sphere lies inside its body, so then none touches the
+    other body: `test_candidates` skips the pair, as its samples would (#90)."""
+    ra = wp.quat_to_matrix(qa)
+    rb = wp.quat_to_matrix(qb)
+    d = xa - xb
+    for k in range(16):
+        u = d
+        if k < 3:
+            u = _column(ra, k)
+        elif k < 6:
+            u = _column(rb, k - 3)
+        elif k < 15:
+            u = wp.cross(_column(ra, (k - 6) // 3), _column(rb, (k - 6) % 3))
+        length = wp.length(u)
+        if length > 1.0e-6:
+            u = u / length
+            gap = wp.abs(wp.dot(d, u)) - _extent(shape_a, size_a, ra, u)
+            if gap - _extent(shape_b, size_b, rb, u) > APART_M:
+                return True
+    return False
+
+
 @wp.func
 def _tested(shape_a: int, size_a: wp.vec3, shape_b: int) -> int:
     """How many of body a's samples to test against body b. None against a sphere unless
@@ -1083,18 +1231,120 @@ def _sink(
     return wp.vec4(n[0], n[1], n[2], radius - hit[3])
 
 
+@wp.struct
+class Candidates:
+    """Pairs of bodies whose bounding spheres meet, listed by `find_candidates` for
+    `test_candidates` (#90): `owner` is the body whose thread found the pair, `other` its
+    neighbour. `rows[i]` counts the entries of body i's row of friction anchors in use."""
+
+    count: wp.array(dtype=wp.int32)
+    owner: wp.array(dtype=wp.int32)
+    other: wp.array(dtype=wp.int32)
+    rows: wp.array(dtype=wp.int32)
+
+
+CELLS_PER_BODY = wp.constant(27)
+"""The grid cells a body's neighbours can lie in, 3 along each axis (`find_candidates`)."""
+CELL_SPAN = 2.002
+"""The hash grid's cell width in units of the largest bound: past twice the bound, so
+that a body's reach, with `CELL_MARGIN`, spans at most 3 cells along each axis."""
+CELL_MARGIN = wp.constant(0.001)
+"""How far past its reach a body looks, in units of the largest bound: past the rounding
+of the cells' edges."""
+
+
 @wp.kernel
-def detect(
+def find_candidates(
     grid: wp.uint64,
+    cell_m: float,
+    position_m: wp.array(dtype=wp.vec3),
+    bounds_m: wp.array(dtype=float),
+    max_bound_m: float,
+    overflows: wp.array(dtype=wp.int32),
+    candidates: Candidates,
+    previous: Anchors,
+    anchors: Anchors,
+    pairs_per_body: int,
+    asleep: wp.array(dtype=wp.int32),
+    held: wp.array(dtype=wp.int32),
+):
+    """Body i's candidate pairs in one of the `CELLS_PER_BODY` cells of the hash grid
+    (width `cell_m`) about it, by its own thread: each neighbour j > i whose bounding
+    sphere meets i's is listed once, for `test_candidates` to test by its own thread
+    (#90: tested here, body by body, the pairs of a pile took 27 of a frame's 36 ms; a
+    thread per body, not per cell, took 2.4 ms a frame, each thread's lookups waiting on
+    each other). A pair past the list's room is dropped and counted, and holds both
+    bodies back from sleeping. A sleeping body lists nothing: its pairs with sleeping
+    bodies keep their anchors as they are, and an awake neighbour lists it, whichever
+    index it has (ADR 0033).
+
+    The thread of the first cell clears row i of the friction anchors, `pairs_per_body`
+    entries, to be written again by `test_candidates`; a sleeping body's row keeps its
+    pairs with sleeping bodies."""
+    tid = wp.tid()
+    i = tid // CELLS_PER_BODY
+    k = tid % CELLS_PER_BODY
+    x = position_m[i]
+    row = i * pairs_per_body
+    if k == 0:
+        for r in range(pairs_per_body):
+            anchors.other[row + r] = -1
+            anchors.stuck[row + r] = 0
+        rows = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
+        if asleep[i] == 1:  # its pairs with sleeping bodies keep their anchors
+            for r in range(pairs_per_body):
+                old = row + r
+                other = previous.other[old]
+                if other >= 0:  # noqa: SIM102 (Warp's `and` does not short-circuit)
+                    if asleep[other] == 1:
+                        entry = row + rows
+                        rows += 1
+                        anchors.other[entry] = other
+                        anchors.stuck[entry] = previous.stuck[old]
+                        anchors.normal[entry] = previous.normal[old]
+                        anchors.offset_a_m[entry] = previous.offset_a_m[old]
+                        anchors.offset_b_m[entry] = previous.offset_b_m[old]
+        candidates.rows[i] = rows
+    if asleep[i] == 1:
+        return  # an awake neighbour lists it, whichever index it has
+    # The cells the sphere of i's reach (its bound and the largest) meets, x fastest, as
+    # Warp's own query goes; this thread's is looked up by its centre alone.
+    reach = bounds_m[i] + max_bound_m + CELL_MARGIN * max_bound_m
+    cell = wp.vec3i(k % 3, (k // 3) % 3, k // 9)
+    centre = wp.vec3(0.0, 0.0, 0.0)
+    for a in range(3):
+        first = int(wp.floor((x[a] - reach) / cell_m))
+        last = int(wp.floor((x[a] + reach) / cell_m))
+        cell[a] = first + cell[a]
+        if cell[a] > last:
+            return
+        centre[a] = (float(cell[a]) + 0.5) * cell_m
+    query = wp.hash_grid_query(grid, centre, 0.25 * cell_m)
+    j = int(0)  # noqa: UP018, RUF046 (Warp needs a mutable int)
+    while wp.hash_grid_query_next(query, j):
+        # Each pair once: by its smaller index, or by the awake body if the other sleeps.
+        sleeper = j < i and asleep[j] == 1
+        if (j > i or sleeper) and wp.length(position_m[j] - x) < bounds_m[i] + bounds_m[j]:
+            slot = wp.atomic_add(candidates.count, 0, 1)
+            if slot < candidates.owner.shape[0]:
+                candidates.owner[slot] = i
+                candidates.other[slot] = j
+            else:
+                wp.atomic_add(overflows, 0, 1)
+                held[i] = 1  # a pair lost: neither may sleep this frame
+                held[j] = 1
+
+
+@wp.kernel
+def test_candidates(
     position_m: wp.array(dtype=wp.vec3),
     orientation: wp.array(dtype=wp.quat),
     shapes: wp.array(dtype=wp.int32),
     sizes_m: wp.array(dtype=wp.vec3),
-    bounds_m: wp.array(dtype=float),
-    max_bound_m: float,
     signs: wp.array(dtype=wp.vec3),
     overflows: wp.array(dtype=wp.int32),
     patches: Patches,
+    candidates: Candidates,
     previous: Anchors,
     anchors: Anchors,
     pairs_per_body: int,
@@ -1103,93 +1353,77 @@ def detect(
     root: wp.array(dtype=wp.int32),
     wake: wp.array(dtype=wp.int32),
 ):
-    """Body i's pairs: each neighbour j > i within reach (the hash grid) whose sample
-    spheres and i's (as `_tested` says) touch gets a patch; each pair is met once. A pair
-    past the room is dropped and counted, and holds both bodies back from sleeping.
-    A sleeping body tests nothing: its pairs with sleeping bodies keep their anchors as
-    they are, and an awake neighbour tests it, whichever index it has. A sleeping body an
-    awake one touches has its island marked in `wake`; their pair starts with no anchor
-    (ADR 0033).
+    """Candidate pair c, by its own thread: if the sample spheres of its two bodies touch
+    (as `_tested` says), it gets a patch. A pair past the room is dropped and counted,
+    and holds both bodies back from sleeping. A sleeping body an awake one touches has its
+    island marked in `wake`; their pair starts with no anchor (ADR 0033).
 
-    Row i of the friction anchors, `pairs_per_body` entries, is written again: a pair
-    still in contact carries its anchor over from the last substep (`previous`), a pair
-    no longer in contact loses it. Past the row's room a pair has no anchor, and its
+    A pair in contact gets the next entry of its owner's row of friction anchors, and
+    carries its anchor over from the last substep (`previous`) if it had one; a pair no
+    longer in contact has lost it. Past the row's room a pair has no anchor, and its
     static friction undoes only each substep's sliding (ADR 0032)."""
-    i = wp.tid()
+    c = wp.tid()
+    if c >= wp.min(candidates.count[0], candidates.owner.shape[0]):
+        return
+    i = candidates.owner[c]
+    j = candidates.other[c]
+    sleeper = j < i and asleep[j] == 1
     x = position_m[i]
     q = orientation[i]
+    xj = position_m[j]
+    qj = orientation[j]
+    if _apart(x, q, shapes[i], sizes_m[i], xj, qj, shapes[j], sizes_m[j]):
+        return
+    # Depths only: no shared normal. Every sample is tested, with no early exit: the
+    # order in which touching pairs take the patches decides which are dropped when they
+    # run out, and stopping at the first sample sunk in let a box sunk deep in another,
+    # its pair dropped for a while, take the room first and be thrown out (#90).
     none = wp.vec3(0.0, 0.0, 0.0)
-    row = i * pairs_per_body
-    for r in range(pairs_per_body):
-        anchors.other[row + r] = -1
-        anchors.stuck[row + r] = 0
-    rows = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
-    if asleep[i] == 1:  # its pairs with sleeping bodies keep their anchors
-        for r in range(pairs_per_body):
-            old = row + r
-            other = previous.other[old]
-            if other >= 0:  # noqa: SIM102 (Warp's `and` does not short-circuit: no asleep[-1])
-                if asleep[other] == 1:
-                    entry = row + rows
-                    rows += 1
-                    anchors.other[entry] = other
-                    anchors.stuck[entry] = previous.stuck[old]
-                    anchors.normal[entry] = previous.normal[old]
-                    anchors.offset_a_m[entry] = previous.offset_a_m[old]
-                    anchors.offset_b_m[entry] = previous.offset_b_m[old]
-        return  # an awake neighbour tests it, whichever index it has
-    query = wp.hash_grid_query(grid, x, bounds_m[i] + max_bound_m)
-    j = int(0)  # noqa: UP018, RUF046 (Warp needs a mutable int)
-    while wp.hash_grid_query_next(query, j):
-        # Each pair once: by its smaller index, or by the awake body if the other sleeps.
-        sleeper = j < i and asleep[j] == 1
-        if (j > i or sleeper) and wp.length(position_m[j] - x) < bounds_m[i] + bounds_m[j]:
-            xj = position_m[j]
-            qj = orientation[j]
-            axis = wp.vec3(0.0, 0.0, 0.0)
-            if shapes[i] == 0 and shapes[j] == 0:
-                axis = _box_axis(x, q, sizes_m[i], xj, qj, sizes_m[j])
-            touching = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
-            for k in range(_tested(shapes[i], sizes_m[i], shapes[j])):
-                sample = _sample(shapes[i], sizes_m[i], k, signs)
-                centre = x + wp.quat_rotate(q, wp.vec3(sample[0], sample[1], sample[2]))
-                if _sink(centre, sample[3], xj, qj, none, shapes[j], sizes_m[j], axis)[3] > 0.0:
-                    touching = 1
-            back = _tested(shapes[j], sizes_m[j], shapes[i])
-            if shapes[i] == 1 and shapes[j] == 1:
-                back = 0
-            if touching == 0:
-                for k in range(back):
-                    sample = _sample(shapes[j], sizes_m[j], k, signs)
-                    centre = xj + wp.quat_rotate(qj, wp.vec3(sample[0], sample[1], sample[2]))
-                    if _sink(centre, sample[3], x, q, none, shapes[i], sizes_m[i], -axis)[3] > 0.0:
-                        touching = 1
-            if touching == 1:
-                if asleep[j] == 1:
-                    wake[root[j]] = 1
-                slot = wp.atomic_add(patches.count, 0, 1)
-                if slot < patches.a.shape[0]:
-                    patches.a[slot] = wp.min(i, j)
-                    patches.b[slot] = wp.max(i, j)
-                    wp.atomic_add(patches.per_body, i, 1)
-                    wp.atomic_add(patches.per_body, j, 1)
-                    entry = int(-1)  # noqa: UP018, RUF046 (a mutable int for Warp)
-                    if rows < pairs_per_body and not sleeper:
-                        entry = row + rows
-                        rows += 1
-                        anchors.other[entry] = j
-                        for r in range(pairs_per_body):
-                            old = row + r
-                            if previous.other[old] == j and previous.stuck[old] == 1:
-                                anchors.stuck[entry] = 1
-                                anchors.normal[entry] = previous.normal[old]
-                                anchors.offset_a_m[entry] = previous.offset_a_m[old]
-                                anchors.offset_b_m[entry] = previous.offset_b_m[old]
-                    patches.anchor[slot] = entry
-                else:
-                    wp.atomic_add(overflows, 0, 1)
-                    held[i] = 1  # a pair lost: neither may sleep this frame
-                    held[j] = 1
+    touching = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
+    count = _tested(shapes[i], sizes_m[i], shapes[j])
+    for step in range(count):
+        sample = _sample(shapes[i], sizes_m[i], step, signs)
+        centre = x + wp.quat_rotate(q, wp.vec3(sample[0], sample[1], sample[2]))
+        if _sink(centre, sample[3], xj, qj, none, shapes[j], sizes_m[j], none)[3] > 0.0:
+            touching = 1
+    back = _tested(shapes[j], sizes_m[j], shapes[i])
+    if shapes[i] == 1 and shapes[j] == 1:
+        back = 0
+    if touching == 0:
+        for step in range(back):
+            sample = _sample(shapes[j], sizes_m[j], step, signs)
+            centre = xj + wp.quat_rotate(qj, wp.vec3(sample[0], sample[1], sample[2]))
+            if _sink(centre, sample[3], x, q, none, shapes[i], sizes_m[i], none)[3] > 0.0:
+                touching = 1
+    if touching == 0:
+        return
+    if asleep[j] == 1:
+        wake[root[j]] = 1
+    slot = wp.atomic_add(patches.count, 0, 1)
+    if slot < patches.a.shape[0]:
+        patches.a[slot] = wp.min(i, j)
+        patches.b[slot] = wp.max(i, j)
+        wp.atomic_add(patches.per_body, i, 1)
+        wp.atomic_add(patches.per_body, j, 1)
+        entry = int(-1)  # noqa: UP018, RUF046 (a mutable int for Warp)
+        if not sleeper:
+            rows = wp.atomic_add(candidates.rows, i, 1)
+            if rows < pairs_per_body:
+                row = i * pairs_per_body
+                entry = row + rows
+                anchors.other[entry] = j
+                for r in range(pairs_per_body):
+                    old = row + r
+                    if previous.other[old] == j and previous.stuck[old] == 1:
+                        anchors.stuck[entry] = 1
+                        anchors.normal[entry] = previous.normal[old]
+                        anchors.offset_a_m[entry] = previous.offset_a_m[old]
+                        anchors.offset_b_m[entry] = previous.offset_b_m[old]
+        patches.anchor[slot] = entry
+    else:
+        wp.atomic_add(overflows, 0, 1)
+        held[i] = 1  # a pair lost: neither may sleep this frame
+        held[j] = 1
 
 
 @wp.kernel
@@ -1227,7 +1461,7 @@ def solve_pairs(
     Then the pair's static friction (ADR 0032), as `solve_static`'s, with μs the
     geometric mean of the two. When one body rests on the other (the normal within 60° of
     the vertical) and the patch is wide (`_wide`), it brings the upper body's centre back
-    to where the pair's anchor on the lower one holds it (`Anchors`, the entry `detect`
+    to where the pair's anchor on the lower one holds it (`Anchors`, the entry `test_candidates`
     gave the pair), carried as the lower body moves and turns, the leftover of its Jacobi
     share undone in later substeps as the normal overlap's is, so a pair holds up to μs.
     Both bodies move without turning: the torque the shifted normal forces would pass to

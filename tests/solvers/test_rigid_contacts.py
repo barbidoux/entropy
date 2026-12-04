@@ -6,10 +6,13 @@ import math
 
 import numpy as np
 import pytest
+import warp as wp
 
-from entropy.solvers.rigid import Body, RigidSetup, RigidSolver, Shape
+from entropy.solvers.rigid import MAX_SUBSTEP_S, Body, RigidSetup, RigidSolver, Shape
+from entropy.solvers.rigid.solver import _BOX_SIGNS
 from entropy.world.maps import Environment
 from entropy.world.sdf import Box, HalfSpace, OpenBox, Solids
+from tests.solvers._rigid_test_kernels import pair_reach, static_reach
 
 GRAVITY = Environment().gravity_m_per_s2
 FLOOR = Solids((HalfSpace((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),))
@@ -295,27 +298,29 @@ def test_the_tank_s_glass_keeps_a_thrown_box_in(
 
 
 def test_pairs_past_the_capacity_are_counted_not_lost_silently(device: str) -> None:
-    """With room for 1 pair of bodies, two small boxes resting on a wide one make 2: one is
-    dropped each substep and counted for the HUD, as one step's count, not a sum that
-    grows (and wraps), and cleared by a restore. The contacts with the static solids need
-    no room."""
+    """With room for 1 pair of bodies, two small boxes sunk 0.1 mm into a wide one make 2:
+    one is dropped and counted for the HUD, as one step's count, not a sum that grows
+    (and wraps), and cleared by a restore. The contacts with the static solids need no
+    room. Steps of one substep each: which pair is dropped is the GPU's choice (the
+    order its threads take the room in), and a box whose pair it keeps dropping sinks
+    into the wide one, to be thrown out should it take the room back (#90)."""
     solver = _solver(device, max_pairs=1)
     small = (0.1, 0.1, 0.1)
     solver.add_bodies(
         [
             Body(Shape.BOX, (0.5, 0.5, 0.1), 600.0, position_m=(0.0, 0.0, 0.1)),
-            Body(Shape.BOX, small, 600.0, position_m=(-0.25, 0.0, 0.3)),
-            Body(Shape.BOX, small, 600.0, position_m=(0.25, 0.0, 0.3)),
+            Body(Shape.BOX, small, 600.0, position_m=(-0.25, 0.0, 0.2999)),
+            Body(Shape.BOX, small, 600.0, position_m=(0.25, 0.0, 0.2999)),
         ]
     )
 
-    _run(solver, 0.5)
+    solver.step(MAX_SUBSTEP_S)
     solver.max_advance_s()
     first = solver.diagnostics()["pair_overflows"]
-    solver.step(1.0 / 60.0)
+    solver.step(MAX_SUBSTEP_S)
     solver.max_advance_s()
 
-    assert first == 8  # one pair dropped in each of the step's 8 substeps
+    assert first == 1  # one pair dropped in the step's one substep
     assert solver.diagnostics()["pair_overflows"] == first
     solver.restore({**solver.checkpoint(), "count": 0})
     assert solver.diagnostics()["contacts"] == 0
@@ -869,3 +874,104 @@ def test_a_stack_resting_on_a_frictionless_slope_stays_stacked(device: str) -> N
 
     x = solver.body_positions()
     assert abs(float((x[1] - x[0]) @ down)) < 1e-3
+
+
+def test_bodies_set_aside_from_the_static_solve_touch_nothing(device: str) -> None:
+    """A body whose bounding sphere stays clear of every static solid skips its static
+    solve (#90: in a pile of 5,000, most bodies touch neither floor nor wall). The test
+    must be safe: over 20,000 bodies of every shape, turned and moving at random near a
+    slope, a table and a tank, none it sets aside has a sample within `TOUCH_M` of a
+    static plane or a bounding sphere reaching a static box. Most bodies in the tank's
+    middle are set aside."""
+    solids = Solids(
+        (
+            HalfSpace((0.0, 0.0, -1.0), (0.3, 0.0, 1.0)),
+            Box((3.0, 0.0, 0.5), (0.6, 0.4, 0.05)),
+            OpenBox((-3.0, -1.0, 0.0), (-1.0, 1.0, 1.0), 0.05),
+        )
+    ).to_device(device)
+    rng = np.random.default_rng(3)
+    count = 20000
+    solver = RigidSolver.create(RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=count), device)
+    shapes = rng.integers(0, 3, count)
+    sizes = {0: (0.08, 0.05, 0.12), 1: (0.07, 0.0, 0.0), 2: (0.05, 0.08, 0.0)}
+    centres = np.column_stack(
+        [
+            rng.uniform(-3.4, 4.0, count),
+            rng.uniform(-1.4, 1.4, count),
+            rng.uniform(-1.3, 1.4, count),
+        ]
+    )
+    turns = rng.normal(size=(count, 4))
+    turns /= np.linalg.norm(turns, axis=1, keepdims=True)
+    solver.add_bodies([Body(Shape(int(s)), sizes[int(s)], DENSITY_KG_PER_M3,
+                            position_m=tuple(c), orientation=tuple(q))
+                       for s, c, q in zip(shapes, centres, turns, strict=True)])  # fmt: skip
+    state = solver.checkpoint()
+    starts = centres - rng.uniform(-0.05, 0.05, (count, 3))
+    signs = wp.array(_BOX_SIGNS, dtype=wp.vec3, device=device)
+    far = wp.zeros(count, dtype=wp.int32, device=device)
+    near = wp.zeros(count, dtype=wp.int32, device=device)
+
+    wp.launch(static_reach, dim=count,
+              inputs=[wp.array(starts, dtype=wp.vec3, device=device),
+                      wp.array(centres, dtype=wp.vec3, device=device),
+                      wp.array(state["orientations"], dtype=wp.quat, device=device),
+                      wp.array(state["shapes"], dtype=wp.int32, device=device),
+                      wp.array(state["sizes_m"], dtype=wp.vec3, device=device),
+                      wp.array(state["bounds_m"], dtype=float, device=device), signs,
+                      *solids.arrays(), far, near],
+              device=device)  # fmt: skip
+
+    far_np, near_np = far.numpy().astype(bool), near.numpy().astype(bool)
+    assert not (far_np & near_np).any()
+    middle = (np.abs(centres[:, 0] + 2.0) < 0.6) & (np.abs(centres[:, 1]) < 0.6)
+    middle &= (centres[:, 2] > 0.3) & (centres[:, 2] < 0.9)
+    assert far_np[middle].mean() > 0.9
+    assert near_np.sum() > 1000  # the test meets the solids often
+
+
+def test_pairs_set_apart_touch_nothing(device: str) -> None:
+    """Two bodies whose bounding spheres meet but which lie apart along an axis of
+    separation are not tested sample by sample (#90). That must be safe: over 20,000
+    pairs of every two shapes, turned at random, 30 m out, their centres 0.3 to 1 times
+    their bounds apart, no pair it sets apart has a sample of either body sunk into the
+    other. Most pairs that touch nothing are set apart."""
+    rng = np.random.default_rng(5)
+    pairs = 20000
+    solver = RigidSolver.create(RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=2 * pairs),
+                                device)  # fmt: skip
+    shapes = rng.integers(0, 3, 2 * pairs)
+    sizes = np.column_stack([rng.uniform(0.02, 0.1, 2 * pairs), rng.uniform(0.02, 0.1, 2 * pairs),
+                             rng.uniform(0.02, 0.1, 2 * pairs)])  # fmt: skip
+    sizes[shapes == 1, 1:] = 0.0
+    sizes[shapes == 2, 2] = 0.0
+    turns = rng.normal(size=(2 * pairs, 4))
+    turns /= np.linalg.norm(turns, axis=1, keepdims=True)
+    bodies = [Body(Shape(int(s)), tuple(z), DENSITY_KG_PER_M3, orientation=tuple(q))
+              for s, z, q in zip(shapes, sizes, turns, strict=True)]  # fmt: skip
+    solver.add_bodies(bodies)
+    bounds = solver.checkpoint()["bounds_m"]
+    directions = rng.normal(size=(pairs, 3))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    reach = rng.uniform(0.3, 1.0, pairs) * (bounds[0::2] + bounds[1::2])
+    positions = np.empty((2 * pairs, 3))
+    positions[0::2] = np.array((30.0, -20.0, 5.0)) + rng.uniform(-1.0, 1.0, (pairs, 3))
+    positions[1::2] = positions[0::2] + reach[:, None] * directions
+    state = solver.checkpoint()
+    signs = wp.array(_BOX_SIGNS, dtype=wp.vec3, device=device)
+    apart = wp.zeros(pairs, dtype=wp.int32, device=device)
+    touching = wp.zeros(pairs, dtype=wp.int32, device=device)
+
+    wp.launch(pair_reach, dim=pairs,
+              inputs=[wp.array(positions, dtype=wp.vec3, device=device),
+                      wp.array(state["orientations"], dtype=wp.quat, device=device),
+                      wp.array(state["shapes"], dtype=wp.int32, device=device),
+                      wp.array(state["sizes_m"], dtype=wp.vec3, device=device), signs,
+                      apart, touching],
+              device=device)  # fmt: skip
+
+    apart_np, touching_np = apart.numpy().astype(bool), touching.numpy().astype(bool)
+    assert not (apart_np & touching_np).any()
+    assert touching_np.sum() > 5000  # the test meets touching pairs often
+    assert apart_np[~touching_np].mean() > 0.5
