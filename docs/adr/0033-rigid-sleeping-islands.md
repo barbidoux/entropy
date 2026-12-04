@@ -43,9 +43,13 @@ Matt decided (2026-11-28) that a pile still sliding very slowly, a few centimetr
 
 - **Islands are rebuilt once per frame, on the GPU**, after the frame's last substep:
   a union-find with compare-and-swap over that substep's pairs of bodies in contact,
-  each link joining the larger root to the smaller, then pointer jumping. The static
+  each link joining the larger root to the smaller, then a find per body. The static
   solids join no island. The root is the island's smallest body index, whatever the
-  order of the threads, so islands are deterministic.
+  order of the threads, so islands are deterministic. Since every link goes to a smaller
+  index, the finds walk until they reach a root and the links retry until they succeed
+  (a failed swap means another thread made progress): on CUDA a chain's links are made
+  all at once and leave trees as deep as the chain, and walks capped at 64 hops left 725
+  of a 1,000-body chain with a wrong root (#103's review).
 - **A body is quiet** when its speed has stayed under `SLEEP_SPEED_M_PER_S` = 0.05 m/s
   for `SLEEP_TIME_S` = 0.5 s (Box2D's rule and values). Its speed is the larger of
   |v| + |ω| r and (|Δx| + |Δθ| r) / Δt, r its bounding radius and Δ over the frame, so
@@ -122,7 +126,10 @@ warm-up), 5,000 boxes of 20 cm in 500 stacks of 10, per 1/30 s frame: all asleep
 0.01 ms; all asleep but one box falling far away 8.2 ms; awake 10.8 ms. With a body
 awake every substep still runs: of the 5.7 ms of GPU work, clearing the hash grid's 2
 million cells takes 1.7 ms, and each of the dozen kernels costs 0.1 to 0.4 ms in early
-exits; the launches add the rest. Those fixed costs are #90's.
+exits; the launches add the rest, so that frame is mostly launch-bound and moves with
+the CPU's state: #103's review measured 9.7 to 9.8 ms against 10.1 to 10.5 ms awake in
+the balanced power plan. Those fixed costs are #90's; the benchmark asks the all-asleep
+frame to cost at most half the awake one, and the one-awake frame no more.
 
 ## Named simplifications
 
@@ -130,7 +137,9 @@ exits; the launches add the rest. Those fixed costs are #90's.
   sleeps, so a pile still settling by a few centimetres a minute stops where it is
   (Matt's decision). A body speeding up from rest slower than 0.1 m/s² freezes before it
   gets going: a block less than about 0.5° past its friction angle (V-RB-03 asks ±1°),
-  or a box tipping very slowly over an edge.
+  or a box tipping very slowly over an edge. A body turning round counts its slowing
+  too: a ball rolled up a 0.5° slope freezes at the top of its roll, 2 m up; at 1° it
+  rolls back down.
 - **One touch wakes the whole island**, however large the pile; a thrown box landing on
   a corner of a 1,000-box pile wakes it all, as in every engine studied.
 - **A large heap may never sleep.** One body moving faster than 0.05 m/s keeps its whole

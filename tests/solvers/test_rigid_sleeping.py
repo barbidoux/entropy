@@ -1,6 +1,8 @@
 """Sleeping islands of the rigid bodies (`entropy.solvers.rigid`, SPEC 5.4, #89, ADR
 0033): bodies at rest sleep in islands, frozen, and wake on contact or a tool."""
 
+import math
+
 import numpy as np
 
 from entropy.solvers.rigid import Body, RigidSetup, RigidSolver, Shape
@@ -18,6 +20,7 @@ def _solver(
     max_bodies: int = 16,
     mu: float = 0.0,
     sleeping: bool = True,
+    max_pairs: int | None = None,
 ) -> RigidSolver:
     """A solver whose static solids have friction `mu`, static and dynamic."""
     setup = RigidSetup(
@@ -27,6 +30,7 @@ def _solver(
         static_friction=mu,
         dynamic_friction=mu,
         sleeping=sleeping,
+        max_pairs=max_pairs,
     )
     return RigidSolver.create(setup, device)
 
@@ -71,10 +75,10 @@ def _stack(device: str, count: int = 3, sleeping: bool = True) -> RigidSolver:
 
 
 def test_a_resting_stack_falls_asleep_whole(device: str) -> None:
-    """Three boxes stacked on the floor, μ = 0.5: within 1.5 s of a 1 s settle all three
-    sleep, in the same frame: the count is never 1 or 2 (ADR 0033)."""
+    """Three boxes stacked on the floor, μ = 0.5, at rest from the start: within 1.5 s all
+    three sleep, in the same frame: counted from the first frame, the count is never 1 or
+    2 (ADR 0033)."""
     solver = _stack(device)
-    _run(solver, 1.0)
     counts = []
     for _ in range(90):
         solver.step(1.0 / 60.0)
@@ -271,11 +275,13 @@ def test_a_struck_sleeping_stack_is_held_as_an_awake_one(device: str) -> None:
 
 
 def test_a_checkpoint_keeps_the_sleep_state() -> None:
-    """The sleep state is state (ADR 0033): restored from a checkpoint taken while a stack
-    falls asleep, the solver moves on exactly as it did, bit for bit on the CPU."""
+    """The sleep state is state (ADR 0033): restored from a checkpoint taken while a
+    stack's quiet timers run, before it sleeps at 0.5 s, the solver moves on exactly as it
+    did, falling asleep at the same frame, bit for bit on the CPU."""
     solver = _stack("cpu")
-    _run(solver, 1.2)
+    _run(solver, 0.25)
     saved = solver.checkpoint()
+    assert not saved["sleep_asleep"].any() and saved["sleep_timer_s"].max() > 0.0
     _run(solver, 2.0)
     expected = solver.body_positions(), _asleep(solver)
     assert expected[1].all()
@@ -366,3 +372,144 @@ def test_a_stack_a_tool_keeps_pushing_stays_awake_then_sleeps_whole(device: str)
 
     assert counts[-1] == 2
     assert set(counts) <= {0, 2}
+
+
+def test_a_chain_of_a_thousand_bodies_is_one_island(device: str) -> None:
+    """The islands' union-find finds every root however deep the trees its parallel links
+    leave: on CUDA a chain of 1,000 bodies in contact links each to the one before at once,
+    and walks capped at 64 hops left 725 of them with a wrong root (#103's review). The
+    root is the island's smallest index (ADR 0033)."""
+    import warp as wp
+
+    from entropy.solvers.rigid import _kernels as kernels
+
+    n = 1000
+    patches = kernels.Patches()
+    patches.count = wp.array([n - 1], dtype=wp.int32, device=device)
+    patches.a = wp.array(np.arange(n - 1, dtype=np.int32), dtype=wp.int32, device=device)
+    patches.b = wp.array(np.arange(1, n, dtype=np.int32), dtype=wp.int32, device=device)
+    for name, dtype in (("impulse", float), ("moment", wp.vec3), ("normal", wp.vec3),
+                        ("spread", wp.mat33)):  # fmt: skip
+        setattr(patches, name, wp.zeros(n - 1, dtype=dtype, device=device))
+    for name in ("upper", "anchor", "clamped"):
+        setattr(patches, name, wp.zeros(n - 1, dtype=wp.int32, device=device))
+    patches.per_body = wp.zeros(n, dtype=wp.int32, device=device)
+    asleep = wp.zeros(n, dtype=wp.int32, device=device)
+    root = wp.zeros(n, dtype=wp.int32, device=device)
+    tallies = [wp.zeros(n, dtype=wp.int32, device=device) for _ in range(3)]
+
+    wp.launch(kernels.island_reset, dim=n, inputs=[asleep, root, *tallies], device=device)
+    wp.launch(kernels.island_join, dim=n - 1, inputs=[patches, root], device=device)
+    wp.launch(kernels.island_compress, dim=n, inputs=[root], device=device)
+
+    assert (root.numpy() == 0).all()
+
+
+def _faraway_faller() -> Body:
+    """A box falling from 3 km far away: awake for 25 s, it keeps the substeps running
+    while everything else sleeps."""
+    return _box((30.0, 30.0, 3000.0))
+
+
+def test_a_sleeping_stack_beside_an_awake_body_wakes_whole(device: str) -> None:
+    """A sleeping island keeps its root while other bodies stay awake (its pairs are not
+    tested while it sleeps), so a tool wakes it whole at once, not body by body (#103's
+    review: without it, waking the top box left the two below asleep)."""
+    solver = _stack(device)
+    solver.add_bodies([_faraway_faller()])
+    _run(solver, 3.0)
+    assert _asleep(solver)[:3].all() and not _asleep(solver)[3]
+
+    solver.set_body_velocity(2, (0.0, 0.0, 0.0))
+
+    assert not _asleep(solver)[:3].any()
+    assert not solver.checkpoint()["sleep_timer_s"][:3].any()  # their timers start again
+
+
+def test_a_stack_on_a_slope_woken_often_keeps_its_anchors(device: str) -> None:
+    """Five boxes stacked on a 20° slope, μ = 0.5, woken every 31 frames for 10 s while a
+    body far away keeps the substeps running: their pairs' friction anchors are carried
+    while they sleep, so the stack does not creep. Dropped, the top box crept 16.9 mm
+    (#103's review)."""
+    theta = math.radians(20.0)
+    normal = np.array([0.0, -math.sin(theta), math.cos(theta)])
+    slope = Solids((HalfSpace((0.0, 0.0, 0.0), tuple(normal)),))
+    solver = _solver(device, solids=slope, mu=0.5)
+    tilt = (math.sin(theta / 2.0), 0.0, 0.0, math.cos(theta / 2.0))
+    solver.add_bodies([_box(tuple((0.1 + 0.2 * k) * normal), mu=0.5, orientation=tilt)
+                       for k in range(5)] + [_faraway_faller()])  # fmt: skip
+    _run(solver, 2.0)
+    assert _asleep(solver)[:5].all()
+    settled = solver.body_positions()[:5].copy()
+
+    for frame in range(600):
+        if frame % 31 == 0:
+            solver.wake_in_box((-1.0, -3.0, -1.0), (1.0, 1.0, 3.0))
+        solver.step(1.0 / 60.0)
+
+    assert np.linalg.norm(solver.body_positions()[:5] - settled, axis=1).max() < 1e-3
+
+
+def test_a_world_all_asleep_runs_again_after_a_restore_or_a_wake(device: str) -> None:
+    """A world all asleep stands still until something changes it: a checkpoint restored
+    (a box in mid-air falls) or `wake_in_box` (the next step runs its substeps)."""
+    solver = _solver(device, mu=0.5)
+    solver.add_bodies([_box((0.0, 0.0, 2.0), mu=0.5)])
+    mid_air = solver.checkpoint()
+    _run(solver, 3.0)
+    solver.step(1.0 / 60.0)
+    assert solver.diagnostics()["substeps"] == 0
+
+    solver.wake_in_box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+    solver.step(1.0 / 60.0)
+    assert solver.diagnostics()["substeps"] == 8
+
+    _run(solver, 2.0)
+    solver.restore(mid_air)
+    _run(solver, 0.3)
+    assert solver.body_positions()[0, 2] < 1.6  # it fell from 2 m
+
+
+def test_bodies_added_after_a_restore_start_awake(device: str) -> None:
+    """Restored to fewer bodies than slept, a solver's new bodies start awake, with fresh
+    sleep state, however the rows they take were left: a box added above falls."""
+    solver = _stack(device)
+    saved = solver.checkpoint()
+    solver.add_bodies([_box((1.0, 0.0, 0.1 + 0.2 * k), mu=0.5) for k in range(2)])
+    _run(solver, 2.0)
+    assert _asleep(solver).all()
+    solver.restore(saved)
+
+    solver.add_bodies([_box((3.0, 0.0, 2.0), mu=0.5)])
+    _run(solver, 0.3)
+
+    assert solver.body_positions()[3, 2] < 1.6
+
+
+def test_a_pair_lost_for_want_of_room_holds_its_island_awake(device: str) -> None:
+    """With room for one pair of bodies, a three-box stack loses one each substep: its
+    bodies are held back from sleeping, since the lost pair's contact is not seen."""
+    solver = _solver(device, mu=0.5, max_pairs=1)
+    solver.add_bodies([_box((0.0, 0.0, 0.1 + 0.2 * k), mu=0.5) for k in range(3)])
+
+    _run(solver, 2.0)
+
+    assert solver.diagnostics()["pair_overflows"] > 0
+    assert not _asleep(solver).any()
+
+
+def test_a_sleeping_checkpoint_restored_with_sleeping_off_wakes_everything() -> None:
+    """A checkpoint of a sleeping stack restored into a solver with sleeping off restores
+    every body awake: frozen there, nothing would ever wake it (#103's review)."""
+    asleep = _stack("cpu")
+    _run(asleep, 2.0)
+    assert _asleep(asleep).all()
+    awake = _stack("cpu", sleeping=False)
+    state = asleep.checkpoint()
+    state["velocities_m_per_s"][2] = (1.0, 0.0, 0.0)  # the top box given a push
+
+    awake.restore(state)
+
+    assert not _asleep(awake).any()
+    _run(awake, 0.1)
+    assert awake.body_positions()[2, 0] > 0.01

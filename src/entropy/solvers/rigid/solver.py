@@ -54,9 +54,10 @@ Simplifications, named (CLAUDE.md rule 7):
 - sleeping (ADR 0033, which gives the numbers): islands sleep whole once every body has
   stayed under 0.05 m/s for 0.5 s, resting on a static solid, so slow creep is frozen
   and a body speeding up very slowly from rest freezes before it gets going; one touch
-  wakes a whole island; a large heap that keeps shifting may never sleep; water does not
-  wake a body until the coupling (#92) does; removing a support does not wake; with any
-  body awake every substep still runs over every body.
+  wakes a whole island, and its own contacts come back a substep later; a large heap that
+  keeps shifting may never sleep; water does not wake a body until the coupling (#92)
+  does; removing a support does not wake; with any body awake every substep still runs
+  over every body.
 
 NaN guard (SPEC 5.9): after each step a kernel counts non-finite bodies into a small
 status array, copied to the host without waiting; the next call reads it. A non-finite
@@ -468,23 +469,26 @@ class RigidSolver:
                     flat = values.reshape(n * rows, *values.shape[2:])
                     wp.copy(array, wp.array(flat, dtype=array.dtype, device=self._device),
                             count=n * rows)  # fmt: skip
-        if all(f"sleep_{name}" in state for name, _ in _SLEEP):
+        sleeping = 0
+        has_sleep = all(f"sleep_{name}" in state for name, _ in _SLEEP)
+        if has_sleep and self._require_setup().sleeping:
             for name, array in self._sleep.items():
                 if n:
                     values = wp.array(state[f"sleep_{name}"], dtype=array.dtype,
                                       device=self._device)  # fmt: skip
                     wp.copy(array, values, count=n)
-        elif n:  # a checkpoint without sleep state: everything awake
+            sleeping = int(np.count_nonzero(state["sleep_asleep"]))
+        elif n:  # no sleep state, or sleeping off (nothing would wake it): all awake
             self._wake_fresh(0, n)
+        self._held.zero_()
         self._count = n
         self._max_bound_m = float(np.max(state["bounds_m"])) if n else 0.0
-        self._diagnostics.update(bodies=n, contacts=0, pair_overflows=0)
+        self._diagnostics.update(bodies=n, contacts=0, pair_overflows=0, sleeping=sleeping)
         self._contact_count.zero_()
         self._static_contacts.zero_()
         self._overflows.zero_()
         self._frozen = None
         self._status_pending = False
-        self._changed = True
 
     def diagnostics(self) -> dict[str, float]:
         return dict(self._diagnostics)

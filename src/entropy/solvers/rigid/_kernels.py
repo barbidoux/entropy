@@ -1750,13 +1750,13 @@ def update_quiet(
 
 @wp.func
 def _find(root: wp.array(dtype=wp.int32), body: int) -> int:
-    """The root of `body`'s island in the union-find held in `root`."""
+    """The root of `body`'s island in the union-find held in `root`. Every link goes to a
+    smaller index, so the walk ends, however deep the tree: on CUDA a chain's links are
+    made all at once, and a walk capped at 64 hops left 725 of 1,000 bodies with a wrong
+    root (#103's review)."""
     r = body
-    for _hop in range(64):
-        parent = root[r]
-        if parent == r:
-            return r
-        r = parent
+    while root[r] < r:
+        r = root[r]
     return r
 
 
@@ -1788,7 +1788,7 @@ def island_join(patches: Patches, root: wp.array(dtype=wp.int32)):
         return
     a = patches.a[p]
     b = patches.b[p]
-    for _try in range(64):
+    while True:  # a failed swap means another thread linked a root: lock-free, it ends
         ra = _find(root, a)
         rb = _find(root, b)
         if ra == rb:

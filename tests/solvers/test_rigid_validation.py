@@ -142,12 +142,15 @@ def test_v_rb_02_a_bounce_rises_e_squared_of_the_drop(device: str, restitution: 
     assert peak == pytest.approx(restitution**2 * 1.0, rel=0.03)
 
 
+@pytest.mark.parametrize("sleeping", [False, True], ids=["awake", "sleeping"])
 @pytest.mark.parametrize("margin_deg", [-1.0, 1.0])
 def test_v_rb_03_a_block_holds_below_the_friction_angle_and_slides_above(
-    device: str, margin_deg: float
+    device: str, margin_deg: float, sleeping: bool
 ) -> None:
     """V-RB-03: a block on an incline with μ = 0.5 (atan μ = 26.57°): 1° below it holds
-    (moves under 1 mm in 1 s), 1° above it slides (over 5 cm)."""
+    (moves under 1 mm in 1 s), 1° above it slides (over 5 cm), with sleeping off and on:
+    asleep the held block cannot move, and the sliding one must not fall asleep
+    (ADR 0033)."""
     from entropy.world.sdf import HalfSpace, Solids
 
     mu = 0.5
@@ -156,7 +159,7 @@ def test_v_rb_03_a_block_holds_below_the_friction_angle_and_slides_above(
     incline = Solids((HalfSpace((0.0, 0.0, 0.0), normal),)).to_device(device)
     solver = RigidSolver.create(
         RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=2, solids=incline,
-                   static_friction=mu, dynamic_friction=mu),
+                   static_friction=mu, dynamic_friction=mu, sleeping=sleeping),
         device,
     )  # fmt: skip
     half = (0.2, 0.2, 0.05)
