@@ -1083,42 +1083,45 @@ def _sink(
     return wp.vec4(n[0], n[1], n[2], radius - hit[3])
 
 
+@wp.struct
+class Candidates:
+    """Pairs of bodies whose bounding spheres meet, listed by `find_candidates` for
+    `test_candidates` (#90): `owner` is the body whose thread found the pair, `other` its
+    neighbour. `rows[i]` counts the entries of body i's row of friction anchors in use."""
+
+    count: wp.array(dtype=wp.int32)
+    owner: wp.array(dtype=wp.int32)
+    other: wp.array(dtype=wp.int32)
+    rows: wp.array(dtype=wp.int32)
+
+
 @wp.kernel
-def detect(
+def find_candidates(
     grid: wp.uint64,
     position_m: wp.array(dtype=wp.vec3),
-    orientation: wp.array(dtype=wp.quat),
-    shapes: wp.array(dtype=wp.int32),
-    sizes_m: wp.array(dtype=wp.vec3),
     bounds_m: wp.array(dtype=float),
     max_bound_m: float,
-    signs: wp.array(dtype=wp.vec3),
     overflows: wp.array(dtype=wp.int32),
-    patches: Patches,
+    candidates: Candidates,
     previous: Anchors,
     anchors: Anchors,
     pairs_per_body: int,
     asleep: wp.array(dtype=wp.int32),
     held: wp.array(dtype=wp.int32),
-    root: wp.array(dtype=wp.int32),
-    wake: wp.array(dtype=wp.int32),
 ):
-    """Body i's pairs: each neighbour j > i within reach (the hash grid) whose sample
-    spheres and i's (as `_tested` says) touch gets a patch; each pair is met once. A pair
-    past the room is dropped and counted, and holds both bodies back from sleeping.
-    A sleeping body tests nothing: its pairs with sleeping bodies keep their anchors as
-    they are, and an awake neighbour tests it, whichever index it has. A sleeping body an
-    awake one touches has its island marked in `wake`; their pair starts with no anchor
+    """Body i's candidate pairs: each neighbour j > i within reach (the hash grid) whose
+    bounding sphere meets i's is listed once, for `test_candidates` to test by its own
+    thread (#90: tested here, body by body, the pairs of a pile took 27 of a frame's 36
+    ms). A pair past the list's room is dropped and counted, and holds both bodies back
+    from sleeping. A sleeping body lists nothing: its pairs with sleeping bodies keep
+    their anchors as they are, and an awake neighbour lists it, whichever index it has
     (ADR 0033).
 
-    Row i of the friction anchors, `pairs_per_body` entries, is written again: a pair
-    still in contact carries its anchor over from the last substep (`previous`), a pair
-    no longer in contact loses it. Past the row's room a pair has no anchor, and its
-    static friction undoes only each substep's sliding (ADR 0032)."""
+    Row i of the friction anchors, `pairs_per_body` entries, is cleared to be written
+    again by `test_candidates`; a sleeping body's row keeps its pairs with sleeping
+    bodies."""
     i = wp.tid()
     x = position_m[i]
-    q = orientation[i]
-    none = wp.vec3(0.0, 0.0, 0.0)
     row = i * pairs_per_body
     for r in range(pairs_per_body):
         anchors.other[row + r] = -1
@@ -1137,59 +1140,110 @@ def detect(
                     anchors.normal[entry] = previous.normal[old]
                     anchors.offset_a_m[entry] = previous.offset_a_m[old]
                     anchors.offset_b_m[entry] = previous.offset_b_m[old]
-        return  # an awake neighbour tests it, whichever index it has
+        candidates.rows[i] = rows
+        return  # an awake neighbour lists it, whichever index it has
+    candidates.rows[i] = 0
     query = wp.hash_grid_query(grid, x, bounds_m[i] + max_bound_m)
     j = int(0)  # noqa: UP018, RUF046 (Warp needs a mutable int)
     while wp.hash_grid_query_next(query, j):
         # Each pair once: by its smaller index, or by the awake body if the other sleeps.
         sleeper = j < i and asleep[j] == 1
         if (j > i or sleeper) and wp.length(position_m[j] - x) < bounds_m[i] + bounds_m[j]:
-            xj = position_m[j]
-            qj = orientation[j]
-            axis = wp.vec3(0.0, 0.0, 0.0)
-            if shapes[i] == 0 and shapes[j] == 0:
-                axis = _box_axis(x, q, sizes_m[i], xj, qj, sizes_m[j])
-            touching = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
-            for k in range(_tested(shapes[i], sizes_m[i], shapes[j])):
-                sample = _sample(shapes[i], sizes_m[i], k, signs)
-                centre = x + wp.quat_rotate(q, wp.vec3(sample[0], sample[1], sample[2]))
-                if _sink(centre, sample[3], xj, qj, none, shapes[j], sizes_m[j], axis)[3] > 0.0:
-                    touching = 1
-            back = _tested(shapes[j], sizes_m[j], shapes[i])
-            if shapes[i] == 1 and shapes[j] == 1:
-                back = 0
-            if touching == 0:
-                for k in range(back):
-                    sample = _sample(shapes[j], sizes_m[j], k, signs)
-                    centre = xj + wp.quat_rotate(qj, wp.vec3(sample[0], sample[1], sample[2]))
-                    if _sink(centre, sample[3], x, q, none, shapes[i], sizes_m[i], -axis)[3] > 0.0:
-                        touching = 1
-            if touching == 1:
-                if asleep[j] == 1:
-                    wake[root[j]] = 1
-                slot = wp.atomic_add(patches.count, 0, 1)
-                if slot < patches.a.shape[0]:
-                    patches.a[slot] = wp.min(i, j)
-                    patches.b[slot] = wp.max(i, j)
-                    wp.atomic_add(patches.per_body, i, 1)
-                    wp.atomic_add(patches.per_body, j, 1)
-                    entry = int(-1)  # noqa: UP018, RUF046 (a mutable int for Warp)
-                    if rows < pairs_per_body and not sleeper:
-                        entry = row + rows
-                        rows += 1
-                        anchors.other[entry] = j
-                        for r in range(pairs_per_body):
-                            old = row + r
-                            if previous.other[old] == j and previous.stuck[old] == 1:
-                                anchors.stuck[entry] = 1
-                                anchors.normal[entry] = previous.normal[old]
-                                anchors.offset_a_m[entry] = previous.offset_a_m[old]
-                                anchors.offset_b_m[entry] = previous.offset_b_m[old]
-                    patches.anchor[slot] = entry
-                else:
-                    wp.atomic_add(overflows, 0, 1)
-                    held[i] = 1  # a pair lost: neither may sleep this frame
-                    held[j] = 1
+            slot = wp.atomic_add(candidates.count, 0, 1)
+            if slot < candidates.owner.shape[0]:
+                candidates.owner[slot] = i
+                candidates.other[slot] = j
+            else:
+                wp.atomic_add(overflows, 0, 1)
+                held[i] = 1  # a pair lost: neither may sleep this frame
+                held[j] = 1
+
+
+@wp.kernel
+def test_candidates(
+    position_m: wp.array(dtype=wp.vec3),
+    orientation: wp.array(dtype=wp.quat),
+    shapes: wp.array(dtype=wp.int32),
+    sizes_m: wp.array(dtype=wp.vec3),
+    signs: wp.array(dtype=wp.vec3),
+    overflows: wp.array(dtype=wp.int32),
+    patches: Patches,
+    candidates: Candidates,
+    previous: Anchors,
+    anchors: Anchors,
+    pairs_per_body: int,
+    asleep: wp.array(dtype=wp.int32),
+    held: wp.array(dtype=wp.int32),
+    root: wp.array(dtype=wp.int32),
+    wake: wp.array(dtype=wp.int32),
+):
+    """Candidate pair c, by its own thread: if the sample spheres of its two bodies touch
+    (as `_tested` says), it gets a patch. A pair past the room is dropped and counted,
+    and holds both bodies back from sleeping. A sleeping body an awake one touches has its
+    island marked in `wake`; their pair starts with no anchor (ADR 0033).
+
+    A pair in contact gets the next entry of its owner's row of friction anchors, and
+    carries its anchor over from the last substep (`previous`) if it had one; a pair no
+    longer in contact has lost it. Past the row's room a pair has no anchor, and its
+    static friction undoes only each substep's sliding (ADR 0032)."""
+    c = wp.tid()
+    if c >= wp.min(candidates.count[0], candidates.owner.shape[0]):
+        return
+    i = candidates.owner[c]
+    j = candidates.other[c]
+    sleeper = j < i and asleep[j] == 1
+    x = position_m[i]
+    q = orientation[i]
+    xj = position_m[j]
+    qj = orientation[j]
+    none = wp.vec3(0.0, 0.0, 0.0)
+    axis = wp.vec3(0.0, 0.0, 0.0)
+    if shapes[i] == 0 and shapes[j] == 0:
+        axis = _box_axis(x, q, sizes_m[i], xj, qj, sizes_m[j])
+    touching = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
+    for k in range(_tested(shapes[i], sizes_m[i], shapes[j])):
+        sample = _sample(shapes[i], sizes_m[i], k, signs)
+        centre = x + wp.quat_rotate(q, wp.vec3(sample[0], sample[1], sample[2]))
+        if _sink(centre, sample[3], xj, qj, none, shapes[j], sizes_m[j], axis)[3] > 0.0:
+            touching = 1
+    back = _tested(shapes[j], sizes_m[j], shapes[i])
+    if shapes[i] == 1 and shapes[j] == 1:
+        back = 0
+    if touching == 0:
+        for k in range(back):
+            sample = _sample(shapes[j], sizes_m[j], k, signs)
+            centre = xj + wp.quat_rotate(qj, wp.vec3(sample[0], sample[1], sample[2]))
+            if _sink(centre, sample[3], x, q, none, shapes[i], sizes_m[i], -axis)[3] > 0.0:
+                touching = 1
+    if touching == 0:
+        return
+    if asleep[j] == 1:
+        wake[root[j]] = 1
+    slot = wp.atomic_add(patches.count, 0, 1)
+    if slot < patches.a.shape[0]:
+        patches.a[slot] = wp.min(i, j)
+        patches.b[slot] = wp.max(i, j)
+        wp.atomic_add(patches.per_body, i, 1)
+        wp.atomic_add(patches.per_body, j, 1)
+        entry = int(-1)  # noqa: UP018, RUF046 (a mutable int for Warp)
+        if not sleeper:
+            rows = wp.atomic_add(candidates.rows, i, 1)
+            if rows < pairs_per_body:
+                row = i * pairs_per_body
+                entry = row + rows
+                anchors.other[entry] = j
+                for r in range(pairs_per_body):
+                    old = row + r
+                    if previous.other[old] == j and previous.stuck[old] == 1:
+                        anchors.stuck[entry] = 1
+                        anchors.normal[entry] = previous.normal[old]
+                        anchors.offset_a_m[entry] = previous.offset_a_m[old]
+                        anchors.offset_b_m[entry] = previous.offset_b_m[old]
+        patches.anchor[slot] = entry
+    else:
+        wp.atomic_add(overflows, 0, 1)
+        held[i] = 1  # a pair lost: neither may sleep this frame
+        held[j] = 1
 
 
 @wp.kernel
@@ -1227,7 +1281,7 @@ def solve_pairs(
     Then the pair's static friction (ADR 0032), as `solve_static`'s, with μs the
     geometric mean of the two. When one body rests on the other (the normal within 60° of
     the vertical) and the patch is wide (`_wide`), it brings the upper body's centre back
-    to where the pair's anchor on the lower one holds it (`Anchors`, the entry `detect`
+    to where the pair's anchor on the lower one holds it (`Anchors`, the entry `test_candidates`
     gave the pair), carried as the lower body moves and turns, the leftover of its Jacobi
     share undone in later substeps as the normal overlap's is, so a pair holds up to μs.
     Both bodies move without turning: the torque the shifted normal forces would pass to

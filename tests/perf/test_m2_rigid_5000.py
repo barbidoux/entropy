@@ -1,7 +1,7 @@
 """M2 measurement: 5,000 rigid bodies against SPEC 3's 3 ms (#90).
 
 5,000 bodies, two boxes of 8 to 16 cm for each capsule (a barrel) of 8 to 10 cm, are
-dropped from a lattice of 25 × 20 × 10 into a room of the Room's size (5 × 4 × 2.7 m,
+dropped from a lattice of 25 by 20 by 10 into a room of the Room's size (5 by 4 by 2.7 m,
 #96, an open box until the map exists), μ = 0.5, sleeping on. Each 1/30 s frame (16
 substeps) is timed on the GPU (CUDA events around `step`) and on the host (the time
 `step` takes to return, Python's orchestration). Two spans: the first 3 s, while the

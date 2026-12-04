@@ -116,6 +116,9 @@ sleeps, how long it has been quiet, its island's root, and its pose at the last 
 PAIRS_PER_BODY = 16
 """Room for pairs of bodies in contact, per body by default: a box in a pile touches up
 to about 10 others."""
+CANDIDATES_PER_PAIR = 2
+"""Room for pairs whose bounding spheres meet, per pair of bodies in contact (#90); past
+it a pair is dropped and counted as a pair past `max_pairs` is."""
 _BOX_SIGNS = np.array(
     [[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
     + [[0, sy, sz] for sy in (-1, 1) for sz in (-1, 1)]
@@ -314,6 +317,13 @@ class RigidSolver:
         patches.anchor = wp.zeros(capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         patches.clamped = wp.zeros(capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         self._patches = patches
+        # The pairs whose bounding spheres meet, each tested by its own thread (#90).
+        candidates = _k.Candidates()
+        candidates.count = wp.zeros(1, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        candidates.owner = wp.zeros(CANDIDATES_PER_PAIR * capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        candidates.other = wp.zeros(CANDIDATES_PER_PAIR * capacity, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        candidates.rows = wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        self._candidates = candidates
         # Friction anchors (ADR 0032): the pairs' table is written again each substep from
         # the last one's, so there are two; the static solids' are kept in place.
         self._pair_anchors = _anchors(PAIRS_PER_BODY * n, device)
@@ -645,17 +655,26 @@ class RigidSolver:
         self._static_contacts.zero_()
         patches.count.zero_()
         patches.per_body.zero_()
+        candidates = self._candidates
+        candidates.count.zero_()
         self._wake.zero_()
         self._grid.build(positions[:count], max(2.0 * self._max_bound_m, 1e-3))
         shapes, sizes = properties["shapes"], properties["sizes_m"]
         self._pair_anchors, self._spare_anchors = self._spare_anchors, self._pair_anchors
         wp.launch(
-            _k.detect,
+            _k.find_candidates,
             dim=count,
-            inputs=[self._grid.id, positions, orientations, shapes, sizes, properties["bounds_m"],
-                    self._max_bound_m, self._signs, self._overflows, patches,
-                    self._spare_anchors, self._pair_anchors, PAIRS_PER_BODY, asleep, self._held,
-                    self._sleep["root"], self._wake],
+            inputs=[self._grid.id, positions, properties["bounds_m"], self._max_bound_m,
+                    self._overflows, candidates, self._spare_anchors, self._pair_anchors,
+                    PAIRS_PER_BODY, asleep, self._held],
+            device=device,
+        )  # fmt: skip
+        wp.launch(
+            _k.test_candidates,
+            dim=candidates.owner.shape[0],
+            inputs=[positions, orientations, shapes, sizes, self._signs, self._overflows,
+                    patches, candidates, self._spare_anchors, self._pair_anchors,
+                    PAIRS_PER_BODY, asleep, self._held, self._sleep["root"], self._wake],
             device=device,
         )  # fmt: skip
         self._wake_marked()  # a sleeper an awake body touches wakes before the pairs are solved
