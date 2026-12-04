@@ -710,12 +710,13 @@ class RigidSolver:
         candidates = self._candidates
         candidates.count.zero_()
         self._wake.zero_()
-        self._grid.build(positions[:count], max(2.0 * self._max_bound_m, 1e-3))
+        cell_m = max(_k.CELL_SPAN * self._max_bound_m, 1e-3)
+        self._grid.build(positions[:count], cell_m)
         shapes, sizes = properties["shapes"], properties["sizes_m"]
         wp.launch(
             _k.find_candidates,
-            dim=count,
-            inputs=[self._grid.id, positions, properties["bounds_m"], self._max_bound_m,
+            dim=count * _k.CELLS_PER_BODY,
+            inputs=[self._grid.id, cell_m, positions, properties["bounds_m"], self._max_bound_m,
                     self._overflows, candidates, previous, anchors,
                     PAIRS_PER_BODY, asleep, self._held],
             device=device,

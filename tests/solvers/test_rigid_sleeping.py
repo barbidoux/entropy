@@ -530,16 +530,26 @@ def test_bodies_added_after_a_restore_start_awake(device: str) -> None:
     assert solver.body_positions()[3, 2] < 1.6
 
 
-def test_a_pair_lost_for_want_of_room_holds_its_island_awake(device: str) -> None:
-    """With room for one pair of bodies, a three-box stack loses one each substep: its
-    bodies are held back from sleeping, since the lost pair's contact is not seen."""
-    solver = _solver(device, mu=0.5, max_pairs=1)
-    solver.add_bodies([_box((0.0, 0.0, 0.1 + 0.2 * k), mu=0.5) for k in range(3)])
+@pytest.mark.parametrize("room", [1, None])
+def test_pairs_lost_for_want_of_room_hold_their_bodies_awake(device: str, room) -> None:
+    """With room for one pair of bodies, the list of pairs whose bounding spheres meet
+    holds 2 (`CANDIDATES_PER_PAIR`). Four boxes resting on the floor in a square, 2 cm
+    apart, make 6: each box has 3, so each loses one every substep, whichever 2 the GPU
+    keeps (#90: a stack that lost a pair in contact sank in, its outcome the GPU's choice),
+    and none may sleep, since a lost pair's contact would not be seen. With room, the same
+    boxes sleep."""
+    solver = _solver(device, mu=0.5, max_pairs=room)
+    solver.add_bodies([_box((0.22 * (k % 2), 0.22 * (k // 2), 0.1), mu=0.5) for k in range(4)])
 
     _run(solver, 2.0)
+    solver.max_advance_s()
 
-    assert solver.diagnostics()["pair_overflows"] > 0
-    assert not _asleep(solver).any()
+    if room == 1:
+        assert solver.diagnostics()["pair_overflows"] == 4 * 8  # 4 lost in each substep
+        assert not _asleep(solver).any()
+    else:
+        assert solver.diagnostics()["pair_overflows"] == 0
+        assert _asleep(solver).all()
 
 
 def test_a_sleeping_checkpoint_restored_with_sleeping_off_wakes_everything(device: str) -> None:
