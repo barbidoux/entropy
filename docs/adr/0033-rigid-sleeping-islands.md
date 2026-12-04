@@ -1,6 +1,6 @@
 # ADR 0033: Rigid bodies sleep in islands, rebuilt each frame on the GPU
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-28
 
 ## Context
@@ -60,9 +60,13 @@ Matt decided (2026-11-28) that a pile still sliding very slowly, a few centimetr
   none is held back: a body a tool set this frame, or a pair dropped for want of room
   (`pair_overflows`). A body can then never sleep under one that moves.
 - **A sleeping body is frozen.** Its velocities are zero; it skips the prediction (no
-  gravity), the static solve and the velocity pass. Pairs of two sleeping bodies are not
-  tested: their anchors are carried over as they are. Sleeping bodies stay in the hash
-  grid, so awake bodies find them.
+  gravity), the static solve and the velocity pass. In `detect` it tests nothing: its
+  pairs with sleeping bodies keep their anchors as they are, and an awake neighbour tests
+  it, whichever index it has (a pair with a sleeper starts with no anchor). Sleeping
+  bodies stay in the hash grid, so awake bodies find them.
+- **A world all asleep stands still.** When every body sleeps and nothing has touched
+  them since the last step (no body added, no tool, no restore), a step runs no substep
+  at all.
 - **Waking:**
   - **Contact:** when `detect` finds an awake body touching a sleeping one, it marks the
     sleeper's island, and a kernel run before the pairs are solved wakes every body of
@@ -79,39 +83,46 @@ Matt decided (2026-11-28) that a pile still sliding very slowly, a few centimetr
   contact and friction physics (stacks, slopes, piles, V-RB-05's stacking) run with it
   off, so a stack that falls asleep cannot pass them trivially; the tests of sleeping
   run with it on, and V-RB-05 runs both ways.
-- **Sleep is state.** Each body's sleep flag, island root, window start and window age
-  go into checkpoints and NaN dumps; a checkpoint or dump without them restores every
-  body awake with a fresh window.
+- **Sleep is state.** Each body's sleep flag, quiet timer, island root and last pose go
+  into checkpoints (`sleep_*`) and NaN dumps (as they were before the frame); a
+  checkpoint or dump without them restores every body awake, its timer at 0.
 - **The count:** `diagnostics()["sleeping"]`, counted in the frame's sleep kernel and
   read with the rest of the status, without waiting. The HUD shows "N corps, dont M
   endormis" once the game runs rigid bodies (the spawner, #93); #89 provides the line.
 
 ## Tests
 
-Written first, each seen failing:
-- V-RB-05 (already passing, committed first).
-- A stack of boxes resting on the floor falls asleep, all its bodies in the same frame,
-  within 1.5 s of being settled; while asleep its positions do not change at all, bit for
-  bit, over 10 s.
-- A sleeping stack costs less: the contacts the solver reports drop to 0 for it, and a
-  `-m perf` benchmark on the laptop shows a sleeping 1,000-box pile's frame at most half
-  an awake one's, recorded (SPEC 3's budget is #90's).
-- A box dropped 0.5 m on a sleeping stack wakes it, every body, in the substep of the
-  contact, and the stack takes the blow as an awake stack does: each box ends within
-  1 mm of where it ends on an awake stack, and no box moves faster than 1.1 times the
-  awake case's fastest. If the one-substep delay below fails it, the woken bodies' own
-  pairs are found in a second pass of `detect` in the same substep.
-- A box thrown up never sleeps in flight; a box sliding on the floor faster than
-  0.05 m/s does not sleep; a ball rolling at 0.5 m/s does not sleep; V-RB-03 passes with
-  sleeping on.
-- A box resting on a box that a tool keeps pushing stays awake; the whole stack sleeps
-  together once both rest.
-- `set_body_velocity` on one box of a sleeping stack wakes the whole stack.
-- A pile of 100 boxes on the floor falls asleep within a few seconds of settling
-  (Matt's decision: its slow creep is frozen).
+Written first, each seen failing where it tests new behaviour (`test_rigid_sleeping.py`):
+- V-RB-05, committed first, already passing by #88's friction; it runs both ways.
+- A body's quiet timer runs at rest and stays at 0 while it slides.
+- A stack falls asleep whole within 1.5 s of settling, the count never partial; asleep,
+  its positions and orientations do not change at all over 10 s, and the solver reports
+  no contacts.
+- Nothing sleeps in zero gravity (no static support); a box sliding at 0.2 m/s and a
+  ball rolling at 0.5 m/s stay awake; V-RB-03 passes with sleeping on; with sleeping off
+  nothing sleeps.
+- Forty boxes of random sizes dropped into a pile all sleep within 15 s (Matt's
+  decision: the slow creep is frozen).
+- A box dropped 0.5 m on a sleeping stack wakes it whole in the frame of the contact; the
+  stack ends within 1 mm of where an awake one ends, no faster than 1.1 times; struck
+  from 0.5 m and 2 m it sinks no deeper than an awake one, within 0.5 mm. Woken only at
+  the frame's end, the top box sank 3.2 mm deeper and the bottom one 0.24 mm into the
+  floor; woken in the substep, 196.39 against 196.31 mm and 192.20 against 192.17 mm
+  between the top and middle centres.
+- A stack a tool keeps pushing stays awake, then sleeps whole; `set_body_velocity`
+  wakes a whole island; `wake_in_box` wakes the islands it meets and no other.
+- A world all asleep runs no substep until a body is added, which falls and wakes it.
 - A checkpoint keeps the sleep state bit for bit; one without it restores everything
   awake; a dump replays a frame with sleeping bodies.
+- The HUD's note: "5,000 corps, dont 4,200 endormis".
 - Every test runs on CPU and CUDA except the bit-for-bit ones (CPU).
+
+Measured on the laptop (`tests/perf/test_m2_rigid_sleeping.py`, unofficial, 20 s
+warm-up), 5,000 boxes of 20 cm in 500 stacks of 10, per 1/30 s frame: all asleep
+0.01 ms; all asleep but one box falling far away 8.2 ms; awake 10.8 ms. With a body
+awake every substep still runs: of the 5.7 ms of GPU work, clearing the hash grid's 2
+million cells takes 1.7 ms, and each of the dozen kernels costs 0.1 to 0.4 ms in early
+exits; the launches add the rest. Those fixed costs are #90's.
 
 ## Named simplifications
 
@@ -122,16 +133,21 @@ Written first, each seen failing:
   or a box tipping very slowly over an edge.
 - **One touch wakes the whole island**, however large the pile; a thrown box landing on
   a corner of a 1,000-box pile wakes it all, as in every engine studied.
-- **A woken island's own contacts come back one substep later** (unless the test above
-  needs the second pass): for that substep its bodies are not held against each other,
-  so a struck body can be pushed into the one under it by up to about half the striking
-  body's step, and is pushed back in the next substep.
+- **A large heap may never sleep.** One body moving faster than 0.05 m/s keeps its whole
+  island awake, and a heap shifts now and then (ADR 0032's "piles still move"): 1,000
+  boxes of random sizes dropped in 100 columns end as one island of about 820 bodies,
+  still awake after 40 s, a few of them moving at 0.1 to 0.9 m/s. Neat stacks and small
+  piles sleep. #90's Gauss–Seidel settling is the way.
+- **A woken island's own contacts come back one substep later:** for that substep its
+  bodies are not held against each other. Measured, a struck stack sinks as an awake one
+  does to within 0.1 mm, so no second pass of `detect` was needed.
 - **Water does not wake a sleeping body** until the coupling (#92) does it.
 - **Removing a support does not wake.** No body or solid can be removed yet; when Build
   mode (M6) edits solids or a tool deletes bodies, the islands they touched must be
   woken.
-- **Sleeping bodies still cost their place in the hash grid** and their thread's early
-  exit in each kernel; the active bodies are not compacted (a later optimisation, #90).
+- **With any body awake, the fixed costs remain** (above): the hash grid is cleared and
+  rebuilt over every body, and every kernel is launched over every body or patch slot,
+  each substep. The active bodies are not compacted (#90).
 - Islands are tested once per frame, so a body is asleep or awake for a whole frame,
   apart from waking.
 

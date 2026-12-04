@@ -7,6 +7,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Rigid bodies sleep in islands (#89, ADR 0033).
+  - Once per frame a GPU union-find builds the islands of bodies in contact; an island
+    sleeps whole when every body has stayed under 0.05 m/s for 0.5 s, one rests on a
+    static solid and no tool holds it. A pile still creeping slowly is frozen (Matt's
+    decision).
+  - A sleeping body is frozen and tests nothing; a world all asleep runs no substep
+    (5,000 boxes: 0.01 ms per frame against 10.8 ms awake, unofficial). With one body
+    awake the fixed costs remain (8.2 ms), #90's.
+  - Contact with an awake body wakes an island in the same substep, so a struck stack is
+    held as an awake one; `set_body_velocity` and `wake_in_box` wake whole islands.
+  - Sleep state in checkpoints and dumps; `RigidSetup.sleeping` (on by default) turns it
+    off for the contact and friction tests; `diagnostics()["sleeping"]` and the HUD note
+    "N corps, dont M endormis".
+  - V-RB-05: ten stacked boxes stand for a minute within 1 mm, awake and asleep.
+  - Named limits: one touch wakes a whole island; a large heap that keeps shifting may
+    never sleep; water wakes nothing until the coupling (#92).
 - Rigid friction and restitution (#88, ADR 0032).
   - Bodies and the static solids have static and dynamic friction and a restitution
     (one set for all the static solids, in `RigidSetup`). A pair takes the geometric

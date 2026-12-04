@@ -347,3 +347,22 @@ def test_a_world_all_asleep_skips_its_substeps_until_something_changes(device: s
     assert solver.diagnostics()["substeps"] == 8
     _run(solver, 0.5)
     assert not _asleep(solver).any()
+
+
+def test_a_stack_a_tool_keeps_pushing_stays_awake_then_sleeps_whole(device: str) -> None:
+    """A box on a box, the lower one pushed by a tool every frame for 2 s: the stack stays
+    awake (a tool holds its island back), then, left alone, both fall asleep in the same
+    frame (ADR 0033)."""
+    solver = _stack(device, count=2)
+    _run(solver, 1.0)
+    for _ in range(120):
+        solver.set_body_velocity(0, (0.02, 0.0, 0.0))
+        solver.step(1.0 / 60.0)
+        assert not _asleep(solver).any()
+    counts = []
+    for _ in range(120):
+        solver.step(1.0 / 60.0)
+        counts.append(int(solver.diagnostics()["sleeping"]))
+
+    assert counts[-1] == 2
+    assert set(counts) <= {0, 2}

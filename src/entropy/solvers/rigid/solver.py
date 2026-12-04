@@ -51,7 +51,12 @@ Simplifications, named (CLAUDE.md rule 7):
   friction angle may stick from about 20 m; one surface material for all the static
   solids; torsion about 1.4 times too strong on box faces, and dynamic only; bounces
   1.3 to 1.7 % low;
-- no sleeping yet (#89).
+- sleeping (ADR 0033, which gives the numbers): islands sleep whole once every body has
+  stayed under 0.05 m/s for 0.5 s, resting on a static solid, so slow creep is frozen
+  and a body speeding up very slowly from rest freezes before it gets going; one touch
+  wakes a whole island; a large heap that keeps shifting may never sleep; water does not
+  wake a body until the coupling (#92) does; removing a support does not wake; with any
+  body awake every substep still runs over every body.
 
 NaN guard (SPEC 5.9): after each step a kernel counts non-finite bodies into a small
 status array, copied to the host without waiting; the next call reads it. A non-finite
