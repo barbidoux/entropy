@@ -76,6 +76,17 @@ def _gyroscopic(w_body: wp.vec3, inertia: wp.vec3, dt_s: float) -> wp.vec3:
     return w
 
 
+@wp.struct
+class Counters:
+    """A substep's counts, one entry each: contacts between bodies, contacts with the
+    static solids, patches and candidate pairs (`predict` clears them)."""
+
+    contacts: wp.array(dtype=wp.int32)
+    static_contacts: wp.array(dtype=wp.int32)
+    patches: wp.array(dtype=wp.int32)
+    candidates: wp.array(dtype=wp.int32)
+
+
 @wp.kernel
 def predict(
     position_m: wp.array(dtype=wp.vec3),
@@ -89,14 +100,35 @@ def predict(
     turn: wp.array(dtype=wp.quat),
     rotated_rad: wp.array(dtype=wp.vec3),
     asleep: wp.array(dtype=wp.int32),
+    velocity_before_m_per_s: wp.array(dtype=wp.vec3),
+    angular_before_rad_per_s: wp.array(dtype=wp.vec3),
+    per_body: wp.array(dtype=wp.int32),
+    wake: wp.array(dtype=wp.int32),
+    bouncing: wp.array(dtype=wp.int32),
+    counters: Counters,
 ):
     """The first half of an XPBD substep (Müller et al. 2020): move every body with
     gravity and the gyroscopic torque, and keep the motion as increments: a displacement,
     a turn (the rotation, a quaternion) and the rotation vector it was made of.
     Constraints add their corrections to all three; `recover` turns them into the
     velocities, not the difference of two nearby positions or orientations, which
-    float32 does not keep exact (ADR 0030). A sleeping body does not move (ADR 0033)."""
+    float32 does not keep exact (ADR 0030). A sleeping body does not move (ADR 0033).
+
+    It also starts the substep's bookkeeping, which would otherwise take a copy or a
+    clear of its own each (#90: a frame replayed nine fewer of them a substep): each
+    body's velocities before the substep, its counts of patches, of patches that bounce
+    and its island's mark to wake cleared, and thread 0 clears the `Counters`."""
     i = wp.tid()
+    velocity_before_m_per_s[i] = velocity_m_per_s[i]
+    angular_before_rad_per_s[i] = angular_velocity_rad_per_s[i]
+    per_body[i] = 0
+    wake[i] = 0
+    bouncing[i] = 0
+    if i == 0:
+        counters.contacts[0] = 0
+        counters.static_contacts[0] = 0
+        counters.patches[0] = 0
+        counters.candidates[0] = 0
     if asleep[i] == 1:
         displacement_m[i] = wp.vec3(0.0, 0.0, 0.0)
         turn[i] = wp.quat_identity()

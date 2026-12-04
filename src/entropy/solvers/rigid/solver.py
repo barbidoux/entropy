@@ -696,20 +696,18 @@ class RigidSolver:
         properties = self._properties
         masses, inertia = properties["masses_kg"], properties["inertia_kg_m2"]
         before = [self._velocity_before_m_per_s, self._angular_before_rad_per_s]
-        wp.copy(before[0], velocities[0], count=count)
-        wp.copy(before[1], velocities[1], count=count)
         asleep = self._sleep["asleep"]
-        wp.launch(_k.predict, dim=count,
-                  inputs=[*state, inertia, gravity, h, *increments, asleep],
-                  device=device)  # fmt: skip
         patches = self._patches
-        self._contact_count.zero_()
-        self._static_contacts.zero_()
-        patches.count.zero_()
-        patches.per_body.zero_()
         candidates = self._candidates
-        candidates.count.zero_()
-        self._wake.zero_()
+        counters = _k.Counters()
+        counters.contacts = self._contact_count
+        counters.static_contacts = self._static_contacts
+        counters.patches = patches.count
+        counters.candidates = candidates.count
+        wp.launch(_k.predict, dim=count,
+                  inputs=[*state, inertia, gravity, h, *increments, asleep, *before,
+                          patches.per_body, self._wake, self._bouncing, counters],
+                  device=device)  # fmt: skip
         cell_m = max(_k.CELL_SPAN * self._max_bound_m, 1e-3)
         self._grid.build(positions[:count], cell_m)
         shapes, sizes = properties["shapes"], properties["sizes_m"]
@@ -761,7 +759,6 @@ class RigidSolver:
                           slow, h, self._kinetic_j],
                   device=device)  # fmt: skip
         kicks = [self._kick_m_per_s, self._twist_rad_per_s]
-        self._bouncing.zero_()
         wp.launch(_k.count_bouncing, dim=patches.a.shape[0],
                   inputs=[patches, positions, *before, properties["restitution"], slow,
                           self._bouncing],
