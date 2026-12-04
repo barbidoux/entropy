@@ -83,14 +83,20 @@ def predict(
     displacement_m: wp.array(dtype=wp.vec3),
     turn: wp.array(dtype=wp.quat),
     rotated_rad: wp.array(dtype=wp.vec3),
+    asleep: wp.array(dtype=wp.int32),
 ):
     """The first half of an XPBD substep (Müller et al. 2020): move every body with
     gravity and the gyroscopic torque, and keep the motion as increments: a displacement,
     a turn (the rotation, a quaternion) and the rotation vector it was made of.
     Constraints add their corrections to all three; `recover` turns them into the
     velocities, not the difference of two nearby positions or orientations, which
-    float32 does not keep exact (ADR 0030)."""
+    float32 does not keep exact (ADR 0030). A sleeping body does not move (ADR 0033)."""
     i = wp.tid()
+    if asleep[i] == 1:
+        displacement_m[i] = wp.vec3(0.0, 0.0, 0.0)
+        turn[i] = wp.quat_identity()
+        rotated_rad[i] = wp.vec3(0.0, 0.0, 0.0)
+        return
     q0 = orientation[i]
     v = velocity_m_per_s[i] + gravity_m_per_s2 * dt_s
     # The gyroscopic torque, in the body's frame where the inertia is diagonal. Only its
@@ -598,6 +604,8 @@ def solve_static(
     dynamic_friction: wp.array(dtype=float),
     solids_dynamic_friction: float,
     anchors: Anchors,
+    asleep: wp.array(dtype=wp.int32),
+    touched_static: wp.array(dtype=wp.int32),
 ):
     """Body i against the static solids, by its own thread: one Gauss-Seidel sweep, each
     correction applied before the next is tested, compliance 0.
@@ -659,6 +667,8 @@ def solve_static(
         patch_spread_m2[STATIC_PATCHES * i + s] = wp.mat33()
         patch_touch[STATIC_PATCHES * i + s] = wp.vec4(0.0, 0.0, 0.0, 0.0)
         patch_clamped[STATIC_PATCHES * i + s] = 0
+    if asleep[i] == 1:  # frozen, resting where it fell asleep (ADR 0033)
+        return
     candidates = plane_points.shape[0] + box_centres.shape[0] + 6 * tank_lows.shape[0]
     count = _samples(shape, size)
     for step in range(count):
@@ -860,6 +870,9 @@ def solve_static(
         turn[i] = _unit(correction * turn[i])  # the substep's whole turn, for later passes
         rotated_rad[i] = rotated_rad[i] + spin
         wp.atomic_add(static_contacts, 0, found)
+        touched_static[i] = 1
+    else:
+        touched_static[i] = 0
 
 
 @wp.kernel
@@ -1085,10 +1098,18 @@ def detect(
     previous: Anchors,
     anchors: Anchors,
     pairs_per_body: int,
+    asleep: wp.array(dtype=wp.int32),
+    held: wp.array(dtype=wp.int32),
+    root: wp.array(dtype=wp.int32),
+    wake: wp.array(dtype=wp.int32),
 ):
     """Body i's pairs: each neighbour j > i within reach (the hash grid) whose sample
     spheres and i's (as `_tested` says) touch gets a patch; each pair is met once. A pair
-    past the room is dropped and counted.
+    past the room is dropped and counted, and holds both bodies back from sleeping.
+    A sleeping body tests nothing: its pairs with sleeping bodies keep their anchors as
+    they are, and an awake neighbour tests it, whichever index it has. A sleeping body an
+    awake one touches has its island marked in `wake`; their pair starts with no anchor
+    (ADR 0033).
 
     Row i of the friction anchors, `pairs_per_body` entries, is written again: a pair
     still in contact carries its anchor over from the last substep (`previous`), a pair
@@ -1103,10 +1124,26 @@ def detect(
         anchors.other[row + r] = -1
         anchors.stuck[row + r] = 0
     rows = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
+    if asleep[i] == 1:  # its pairs with sleeping bodies keep their anchors
+        for r in range(pairs_per_body):
+            old = row + r
+            other = previous.other[old]
+            if other >= 0:  # noqa: SIM102 (Warp's `and` does not short-circuit: no asleep[-1])
+                if asleep[other] == 1:
+                    entry = row + rows
+                    rows += 1
+                    anchors.other[entry] = other
+                    anchors.stuck[entry] = previous.stuck[old]
+                    anchors.normal[entry] = previous.normal[old]
+                    anchors.offset_a_m[entry] = previous.offset_a_m[old]
+                    anchors.offset_b_m[entry] = previous.offset_b_m[old]
+        return  # an awake neighbour tests it, whichever index it has
     query = wp.hash_grid_query(grid, x, bounds_m[i] + max_bound_m)
     j = int(0)  # noqa: UP018, RUF046 (Warp needs a mutable int)
     while wp.hash_grid_query_next(query, j):
-        if j > i and wp.length(position_m[j] - x) < bounds_m[i] + bounds_m[j]:
+        # Each pair once: by its smaller index, or by the awake body if the other sleeps.
+        sleeper = j < i and asleep[j] == 1
+        if (j > i or sleeper) and wp.length(position_m[j] - x) < bounds_m[i] + bounds_m[j]:
             xj = position_m[j]
             qj = orientation[j]
             axis = wp.vec3(0.0, 0.0, 0.0)
@@ -1128,14 +1165,16 @@ def detect(
                     if _sink(centre, sample[3], x, q, none, shapes[i], sizes_m[i], -axis)[3] > 0.0:
                         touching = 1
             if touching == 1:
+                if asleep[j] == 1:
+                    wake[root[j]] = 1
                 slot = wp.atomic_add(patches.count, 0, 1)
                 if slot < patches.a.shape[0]:
-                    patches.a[slot] = i
-                    patches.b[slot] = j
+                    patches.a[slot] = wp.min(i, j)
+                    patches.b[slot] = wp.max(i, j)
                     wp.atomic_add(patches.per_body, i, 1)
                     wp.atomic_add(patches.per_body, j, 1)
                     entry = int(-1)  # noqa: UP018, RUF046 (a mutable int for Warp)
-                    if rows < pairs_per_body:
+                    if rows < pairs_per_body and not sleeper:
                         entry = row + rows
                         rows += 1
                         anchors.other[entry] = j
@@ -1149,6 +1188,8 @@ def detect(
                     patches.anchor[slot] = entry
                 else:
                     wp.atomic_add(overflows, 0, 1)
+                    held[i] = 1  # a pair lost: neither may sleep this frame
+                    held[j] = 1
 
 
 @wp.kernel
@@ -1664,6 +1705,218 @@ def apply_velocity_corrections(
     angular_velocity_rad_per_s[i] = angular_velocity_rad_per_s[i] + twist_rad_per_s[i]
     kick_m_per_s[i] = wp.vec3(0.0, 0.0, 0.0)
     twist_rad_per_s[i] = wp.vec3(0.0, 0.0, 0.0)
+
+
+# Sleeping (ADR 0033) -----------------------------------------------------------------
+
+SLEEP_SPEED_M_PER_S = wp.constant(0.05)
+"""A body is quiet while its speed stays under this (Box2D's 0.05 m/s, ADR 0033)."""
+SLEEP_TIME_S = wp.constant(0.5)
+"""... for this long (Box2D's 0.5 s)."""
+
+
+@wp.kernel
+def update_quiet(
+    position_m: wp.array(dtype=wp.vec3),
+    orientation: wp.array(dtype=wp.quat),
+    velocity_m_per_s: wp.array(dtype=wp.vec3),
+    angular_velocity_rad_per_s: wp.array(dtype=wp.vec3),
+    bounds_m: wp.array(dtype=float),
+    last_position_m: wp.array(dtype=wp.vec3),
+    last_orientation: wp.array(dtype=wp.quat),
+    dt_s: float,
+    timer_s: wp.array(dtype=float),
+):
+    """Once per step: body i's speed, the larger of |v| + |ω| r and its frame's motion
+    (|Δx| + |Δθ| r) / Δt, r its bounding radius, so the recovered velocities and the
+    frame's motion both count. Under `SLEEP_SPEED_M_PER_S` the quiet timer runs on by
+    the step (s); over it, it starts again. The pose is kept for the next step."""
+    i = wp.tid()
+    x = position_m[i]
+    q = orientation[i]
+    r = bounds_m[i]
+    lq = last_orientation[i]
+    cosine = wp.abs(wp.dot(q, lq)) / wp.sqrt(wp.dot(q, q) * wp.dot(lq, lq))
+    turned = 2.0 * wp.acos(wp.min(cosine, 1.0))
+    moved = (wp.length(x - last_position_m[i]) + turned * r) / dt_s
+    now = wp.length(velocity_m_per_s[i]) + wp.length(angular_velocity_rad_per_s[i]) * r
+    if wp.max(moved, now) < SLEEP_SPEED_M_PER_S:
+        timer_s[i] = timer_s[i] + dt_s
+    else:
+        timer_s[i] = 0.0
+    last_position_m[i] = x
+    last_orientation[i] = q
+
+
+@wp.func
+def _find(root: wp.array(dtype=wp.int32), body: int) -> int:
+    """The root of `body`'s island in the union-find held in `root`. Every link goes to a
+    smaller index, so the walk ends, however deep the tree: on CUDA a chain's links are
+    made all at once, and a walk capped at 64 hops left 725 of 1,000 bodies with a wrong
+    root (#103's review)."""
+    r = body
+    while root[r] < r:
+        r = root[r]
+    return r
+
+
+@wp.kernel
+def island_reset(
+    asleep: wp.array(dtype=wp.int32),
+    root: wp.array(dtype=wp.int32),
+    quiet_all: wp.array(dtype=wp.int32),
+    supported_all: wp.array(dtype=wp.int32),
+    held_all: wp.array(dtype=wp.int32),
+):
+    """Each awake body its own island; a sleeping one keeps its island's root, since its
+    island's pairs are not tested while it sleeps. The islands' tallies are reset."""
+    i = wp.tid()
+    if asleep[i] == 0:
+        root[i] = i
+    quiet_all[i] = 1
+    supported_all[i] = 0
+    held_all[i] = 0
+
+
+@wp.kernel
+def island_join(patches: Patches, root: wp.array(dtype=wp.int32)):
+    """The islands of patch p's two bodies become one: the larger root is linked to the
+    smaller by compare-and-swap, so the root is the island's smallest index, whatever
+    the threads' order (deterministic islands, ADR 0033)."""
+    p = wp.tid()
+    if p >= wp.min(patches.count[0], patches.a.shape[0]):
+        return
+    a = patches.a[p]
+    b = patches.b[p]
+    while True:  # a failed swap means another thread linked a root: lock-free, it ends
+        ra = _find(root, a)
+        rb = _find(root, b)
+        if ra == rb:
+            return
+        high = wp.max(ra, rb)
+        low = wp.min(ra, rb)
+        if wp.atomic_cas(root, high, high, low) == high:
+            return
+
+
+@wp.kernel
+def island_compress(root: wp.array(dtype=wp.int32)):
+    """Each body points straight at its island's root."""
+    i = wp.tid()
+    root[i] = _find(root, i)
+
+
+@wp.kernel
+def island_tally(
+    asleep: wp.array(dtype=wp.int32),
+    timer_s: wp.array(dtype=float),
+    touched_static: wp.array(dtype=wp.int32),
+    held: wp.array(dtype=wp.int32),
+    root: wp.array(dtype=wp.int32),
+    quiet_all: wp.array(dtype=wp.int32),
+    supported_all: wp.array(dtype=wp.int32),
+    held_all: wp.array(dtype=wp.int32),
+):
+    """Body i's part in its island's decision: whether it is quiet, rests on a static
+    solid, or is held back (a tool set it this frame, or a pair of it was dropped)."""
+    i = wp.tid()
+    r = root[i]
+    quiet = int(0)  # noqa: UP018, RUF046 (a mutable int for Warp)
+    if asleep[i] == 1 or timer_s[i] >= SLEEP_TIME_S:
+        quiet = 1
+    wp.atomic_min(quiet_all, r, quiet)
+    if asleep[i] == 1 or touched_static[i] == 1:
+        wp.atomic_max(supported_all, r, 1)
+    if held[i] == 1:
+        wp.atomic_max(held_all, r, 1)
+
+
+@wp.kernel
+def island_decide(
+    root: wp.array(dtype=wp.int32),
+    quiet_all: wp.array(dtype=wp.int32),
+    supported_all: wp.array(dtype=wp.int32),
+    held_all: wp.array(dtype=wp.int32),
+    asleep: wp.array(dtype=wp.int32),
+    held: wp.array(dtype=wp.int32),
+    velocity_m_per_s: wp.array(dtype=wp.vec3),
+    angular_velocity_rad_per_s: wp.array(dtype=wp.vec3),
+):
+    """An island sleeps whole, when every body in it is quiet, one rests on a static
+    solid and none is held back (ADR 0033); a body falling asleep stops."""
+    i = wp.tid()
+    r = root[i]
+    sleep = quiet_all[r] == 1 and supported_all[r] == 1 and held_all[r] == 0
+    if sleep:
+        if asleep[i] == 0:
+            velocity_m_per_s[i] = wp.vec3(0.0, 0.0, 0.0)
+            angular_velocity_rad_per_s[i] = wp.vec3(0.0, 0.0, 0.0)
+        asleep[i] = 1
+    else:
+        asleep[i] = 0
+    held[i] = 0
+
+
+@wp.kernel
+def wake_islands(
+    asleep: wp.array(dtype=wp.int32),
+    root: wp.array(dtype=wp.int32),
+    wake: wp.array(dtype=wp.int32),
+    timer_s: wp.array(dtype=float),
+    position_m: wp.array(dtype=wp.vec3),
+    orientation: wp.array(dtype=wp.quat),
+    last_position_m: wp.array(dtype=wp.vec3),
+    last_orientation: wp.array(dtype=wp.quat),
+):
+    """Every body of an island marked in `wake` (by its root) wakes, its quiet timer
+    started again where it is (ADR 0033)."""
+    i = wp.tid()
+    if asleep[i] == 1 and wake[root[i]] == 1:
+        asleep[i] = 0
+        timer_s[i] = 0.0
+        last_position_m[i] = position_m[i]
+        last_orientation[i] = orientation[i]
+
+
+@wp.kernel
+def mark_wake_body(
+    index: int,
+    root: wp.array(dtype=wp.int32),
+    wake: wp.array(dtype=wp.int32),
+    held: wp.array(dtype=wp.int32),
+):
+    """A tool set body `index`: its island is marked to wake, and held back this frame."""
+    wake[root[index]] = 1
+    held[index] = 1
+
+
+@wp.kernel
+def mark_wake_box(
+    position_m: wp.array(dtype=wp.vec3),
+    bounds_m: wp.array(dtype=float),
+    root: wp.array(dtype=wp.int32),
+    low_m: wp.vec3,
+    high_m: wp.vec3,
+    wake: wp.array(dtype=wp.int32),
+):
+    """The island of each body whose bounding sphere meets the box is marked to wake."""
+    i = wp.tid()
+    x = position_m[i]
+    r = bounds_m[i]
+    meets = True
+    for k in range(3):
+        if x[k] + r < low_m[k] or x[k] - r > high_m[k]:
+            meets = False
+    if meets:
+        wake[root[i]] = 1
+
+
+@wp.kernel
+def count_sleeping(asleep: wp.array(dtype=wp.int32), status: wp.array(dtype=float)):
+    """status[3] counts the sleeping bodies."""
+    i = wp.tid()
+    if asleep[i] == 1:
+        wp.atomic_add(status, 3, 1.0)
 
 
 @wp.kernel

@@ -1,4 +1,4 @@
-"""Validation of the rigid bodies: V-RB-01 (SPEC 9.4)."""
+"""Validation of the rigid bodies: V-RB-01 to V-RB-05 (SPEC 9.4)."""
 
 import math
 
@@ -142,12 +142,15 @@ def test_v_rb_02_a_bounce_rises_e_squared_of_the_drop(device: str, restitution: 
     assert peak == pytest.approx(restitution**2 * 1.0, rel=0.03)
 
 
+@pytest.mark.parametrize("sleeping", [False, True], ids=["awake", "sleeping"])
 @pytest.mark.parametrize("margin_deg", [-1.0, 1.0])
 def test_v_rb_03_a_block_holds_below_the_friction_angle_and_slides_above(
-    device: str, margin_deg: float
+    device: str, margin_deg: float, sleeping: bool
 ) -> None:
     """V-RB-03: a block on an incline with μ = 0.5 (atan μ = 26.57°): 1° below it holds
-    (moves under 1 mm in 1 s), 1° above it slides (over 5 cm)."""
+    (moves under 1 mm in 1 s), 1° above it slides (over 5 cm), with sleeping off and on:
+    asleep the held block cannot move, and the sliding one must not fall asleep
+    (ADR 0033)."""
     from entropy.world.sdf import HalfSpace, Solids
 
     mu = 0.5
@@ -156,7 +159,7 @@ def test_v_rb_03_a_block_holds_below_the_friction_angle_and_slides_above(
     incline = Solids((HalfSpace((0.0, 0.0, 0.0), normal),)).to_device(device)
     solver = RigidSolver.create(
         RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=2, solids=incline,
-                   static_friction=mu, dynamic_friction=mu),
+                   static_friction=mu, dynamic_friction=mu, sleeping=sleeping),
         device,
     )  # fmt: skip
     half = (0.2, 0.2, 0.05)
@@ -176,3 +179,32 @@ def test_v_rb_03_a_block_holds_below_the_friction_angle_and_slides_above(
         assert moved < 1e-3
     else:
         assert moved > 0.05
+
+
+@pytest.mark.parametrize("sleeping", [False, True], ids=["awake", "sleeping"])
+def test_v_rb_05_a_stack_of_ten_boxes_stands_for_a_minute(device: str, sleeping: bool) -> None:
+    """V-RB-05: ten 20 cm wooden boxes stacked on the floor, μ = 0.5, off the origin and
+    turned 30° about z (where a frictionless stack falls within a minute, ADR 0031): over
+    60 s after 1 s to settle, no box drifts more than 1 mm. The stack's sinking under its
+    own load (7.7 mm, ADR 0031) happens while it settles. It stands awake, by friction
+    (#88), and asleep (ADR 0033)."""
+    from entropy.world.sdf import HalfSpace, Solids
+
+    floor = Solids((HalfSpace((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),)).to_device(device)
+    solver = RigidSolver.create(
+        RigidSetup(gravity_m_per_s2=GRAVITY, max_bodies=16, solids=floor,
+                   static_friction=0.5, dynamic_friction=0.5, sleeping=sleeping),
+        device,
+    )  # fmt: skip
+    turn = (0.0, 0.0, math.sin(math.radians(15.0)), math.cos(math.radians(15.0)))
+    solver.add_bodies([Body(Shape.BOX, (0.1, 0.1, 0.1), 600.0, position_m=(0.5, 0.3, 0.1 + 0.2 * k),
+                            orientation=turn, static_friction=0.5, dynamic_friction=0.5)
+                       for k in range(10)])  # fmt: skip
+    for _ in range(60):
+        solver.step(1.0 / 60.0)
+    settled = solver.body_positions().copy()
+
+    for _ in range(60 * 60):
+        solver.step(1.0 / 60.0)
+
+    assert np.linalg.norm(solver.body_positions() - settled, axis=1).max() <= 1e-3

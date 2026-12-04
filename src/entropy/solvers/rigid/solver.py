@@ -51,7 +51,13 @@ Simplifications, named (CLAUDE.md rule 7):
   friction angle may stick from about 20 m; one surface material for all the static
   solids; torsion about 1.4 times too strong on box faces, and dynamic only; bounces
   1.3 to 1.7 % low;
-- no sleeping yet (#89).
+- sleeping (ADR 0033, which gives the numbers): islands sleep whole once every body has
+  stayed under 0.05 m/s for 0.5 s, resting on a static solid, so slow creep is frozen
+  and a body speeding up very slowly from rest freezes before it gets going; one touch
+  wakes a whole island, and its own contacts come back a substep later; a large heap that
+  keeps shifting may never sleep; water does not wake a body until the coupling (#92)
+  does; removing a support does not wake; with any body awake every substep still runs
+  over every body.
 
 NaN guard (SPEC 5.9): after each step a kernel counts non-finite bodies into a small
 status array, copied to the host without waiting; the next call reads it. A non-finite
@@ -98,6 +104,15 @@ _PROPERTIES = (
     ("dynamic_friction", float),
     ("restitution", float),
 )
+_SLEEP = (
+    ("asleep", wp.int32),
+    ("timer_s", float),
+    ("root", wp.int32),
+    ("last_position_m", wp.vec3),
+    ("last_orientation", wp.quat),
+)
+"""Each body's sleep state (ADR 0033), in checkpoints as `sleep_<name>`: whether it
+sleeps, how long it has been quiet, its island's root, and its pose at the last frame."""
 PAIRS_PER_BODY = 16
 """Room for pairs of bodies in contact, per body by default: a box in a pile touches up
 to about 10 others."""
@@ -135,6 +150,9 @@ class RigidSetup:
     restitution: float = 0.0
     """The static solids' surface coefficients, one set for all of them (a named
     simplification, ADR 0032); 0, none, when not given."""
+    sleeping: bool = True
+    """Whether bodies at rest sleep in islands (ADR 0033). The tests of the contact and
+    friction physics turn it off, so a stack asleep cannot pass them trivially."""
 
     def __post_init__(self) -> None:
         if self.max_bodies <= 0:
@@ -222,6 +240,8 @@ class RigidSolver:
                 value = dump[key]
                 if value.ndim == 1:
                     values[field.name] = tuple(float(v) for v in value)
+                elif value.dtype == np.bool_:
+                    values[field.name] = bool(value)
                 elif np.issubdtype(value.dtype, np.integer):
                     values[field.name] = int(value)
                 else:
@@ -267,6 +287,10 @@ class RigidSolver:
         self._count = 0
         self._state = {name: wp.zeros(n, dtype=dtype, device=device) for name, dtype in _STATE}
         self._before = {name: wp.zeros(n, dtype=dtype, device=device) for name, dtype in _STATE}
+        self._sleep_before = {
+            name: wp.zeros(n, dtype=dtype, device=device)  # pyright: ignore[reportArgumentType]
+            for name, dtype in _SLEEP
+        }
         self._before_count = 0
         self._properties = {
             name: wp.zeros(n, dtype=dtype, device=device)  # pyright: ignore[reportArgumentType]
@@ -316,6 +340,10 @@ class RigidSolver:
         self._twist_rad_per_s = wp.zeros(n, dtype=wp.vec3, device=device)
         self._bouncing = wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         self._kinetic_j = wp.zeros(n, dtype=float, device=device)
+        self._sleep = {
+            name: wp.zeros(n, dtype=dtype, device=device)  # pyright: ignore[reportArgumentType]
+            for name, dtype in _SLEEP
+        }
         self._contact_count = wp.zeros(1, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         self._overflows = wp.zeros(1, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
         self._signs = wp.array(_BOX_SIGNS, dtype=wp.vec3, device=device)
@@ -323,8 +351,17 @@ class RigidSolver:
         self._max_bound_m = 0.0
         self._solids = setup.solids or _no_solids(device)
         cuda = wp.get_device(device).is_cuda
-        self._status = wp.zeros(3, dtype=float, device=device)
-        self._status_host = wp.zeros(3, dtype=float, device="cpu", pinned=cuda)
+        # Sleeping (ADR 0033): which bodies rest on a static solid in the last substep and
+        # which are held back this frame, and the islands' tallies by root.
+        self._touched_static = wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        self._held = wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        self._wake = wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+        self._island_tally = [
+            wp.zeros(n, dtype=wp.int32, device=device)  # pyright: ignore[reportArgumentType]
+            for _ in range(3)
+        ]
+        self._status = wp.zeros(4, dtype=float, device=device)
+        self._status_host = wp.zeros(4, dtype=float, device="cpu", pinned=cuda)
         self._status_event = wp.Event(device) if cuda else None
         self._status_pending = False
         # The dump of the frame that went non-finite; each call raises a new error for it,
@@ -332,7 +369,14 @@ class RigidSolver:
         self._frozen: Path | None = None
         self._last_dt_s = 0.0
         self._timer: Any = None
-        self._diagnostics = {"bodies": 0, "substeps": 0, "contacts": 0, "pair_overflows": 0}
+        self._changed = True  # bodies or their state changed since the last step's status
+        self._diagnostics = {
+            "bodies": 0,
+            "substeps": 0,
+            "contacts": 0,
+            "pair_overflows": 0,
+            "sleeping": 0,
+        }
 
     def step(self, dt_s: float, ctx: Any = None) -> None:
         """Advance every body by `dt_s` seconds in substeps of at most `MAX_SUBSTEP_S`.
@@ -346,10 +390,23 @@ class RigidSolver:
         h = dt_s / n
         count = self._count
         self._before_count = count
+        if (
+            setup.sleeping
+            and count
+            and not self._changed
+            and self._diagnostics["sleeping"] == count
+        ):
+            # Everything sleeps and nothing has touched it since: the world stands still.
+            self._diagnostics.update(substeps=0, contacts=0)
+            self._last_dt_s = dt_s
+            return
         with self._stage("rigid bodies (CUDA)"):
             for name, _ in _STATE:
                 if count:
                     wp.copy(self._before[name], self._state[name], count=count)
+            for name, _ in _SLEEP:
+                if count:
+                    wp.copy(self._sleep_before[name], self._sleep[name], count=count)
             for (_, table, rows), before in zip(
                 self._anchor_tables(), self._anchors_before, strict=True
             ):
@@ -360,8 +417,11 @@ class RigidSolver:
             if count:
                 for _ in range(n):
                     self._substep(h, wp.vec3(*setup.gravity_m_per_s2))
+                if setup.sleeping:
+                    self._sleep_step(dt_s)
         self._diagnostics["substeps"] = n
         self._last_dt_s = dt_s
+        self._changed = False
         self._send_status()
 
     def max_advance_s(self) -> float:
@@ -380,6 +440,8 @@ class RigidSolver:
         state: dict[str, Any] = {"count": n}
         for name, array in (*self._state.items(), *self._properties.items()):
             state[name] = array.numpy()[:n].copy()
+        for name, array in self._sleep.items():
+            state[f"sleep_{name}"] = array.numpy()[:n].copy()
         tables = [table for _, table, _ in self._anchor_tables()]
         return state | self._anchor_state(tables, n)
 
@@ -407,9 +469,21 @@ class RigidSolver:
                     flat = values.reshape(n * rows, *values.shape[2:])
                     wp.copy(array, wp.array(flat, dtype=array.dtype, device=self._device),
                             count=n * rows)  # fmt: skip
+        sleeping = 0
+        has_sleep = all(f"sleep_{name}" in state for name, _ in _SLEEP)
+        if has_sleep and self._require_setup().sleeping:
+            for name, array in self._sleep.items():
+                if n:
+                    values = wp.array(state[f"sleep_{name}"], dtype=array.dtype,
+                                      device=self._device)  # fmt: skip
+                    wp.copy(array, values, count=n)
+            sleeping = int(np.count_nonzero(state["sleep_asleep"]))
+        elif n:  # no sleep state, or sleeping off (nothing would wake it): all awake
+            self._wake_fresh(0, n)
+        self._held.zero_()
         self._count = n
         self._max_bound_m = float(np.max(state["bounds_m"])) if n else 0.0
-        self._diagnostics.update(bodies=n, contacts=0, pair_overflows=0)
+        self._diagnostics.update(bodies=n, contacts=0, pair_overflows=0, sleeping=sleeping)
         self._contact_count.zero_()
         self._static_contacts.zero_()
         self._overflows.zero_()
@@ -457,6 +531,8 @@ class RigidSolver:
         for _, table, per_body in self._anchor_tables():  # none set for the new bodies
             for name, _ in _ANCHOR_FIELDS:
                 getattr(table, name)[start * per_body : (start + count) * per_body].zero_()
+        self._wake_fresh(start, count)
+        self._changed = True
         self._count += count
         self._max_bound_m = max(self._max_bound_m, *rows["bounds_m"])
         self._diagnostics["bodies"] = self._count
@@ -469,6 +545,29 @@ class RigidSolver:
             np.asarray([velocity_m_per_s], np.float32), dtype=wp.vec3, device=self._device
         )
         wp.copy(self._state["velocities_m_per_s"], values, dest_offset=index, count=1)
+        self._changed = True
+        self._wake.zero_()  # its island wakes, and stays awake this frame (ADR 0033)
+        wp.launch(_k.mark_wake_body, dim=1,
+                  inputs=[index, self._sleep["root"], self._wake, self._held],
+                  device=self._device)  # fmt: skip
+        self._wake_marked()
+
+    def wake_in_box(
+        self, low_m: tuple[float, float, float], high_m: tuple[float, float, float]
+    ) -> None:
+        """Wake every island with a body whose bounding sphere meets the box (m), as a tool
+        acting on a region would, or an edit of the static solids (ADR 0033). Raises while
+        frozen."""
+        self._read_status()
+        if not self._count:
+            return
+        self._changed = True
+        self._wake.zero_()
+        wp.launch(_k.mark_wake_box, dim=self._count,
+                  inputs=[self._state["positions_m"], self._properties["bounds_m"],
+                          self._sleep["root"], wp.vec3(*low_m), wp.vec3(*high_m), self._wake],
+                  device=self._device)  # fmt: skip
+        self._wake_marked()
 
     def body_count(self) -> int:
         return self._count
@@ -537,13 +636,16 @@ class RigidSolver:
         before = [self._velocity_before_m_per_s, self._angular_before_rad_per_s]
         wp.copy(before[0], velocities[0], count=count)
         wp.copy(before[1], velocities[1], count=count)
-        wp.launch(_k.predict, dim=count, inputs=[*state, inertia, gravity, h, *increments],
+        asleep = self._sleep["asleep"]
+        wp.launch(_k.predict, dim=count,
+                  inputs=[*state, inertia, gravity, h, *increments, asleep],
                   device=device)  # fmt: skip
         patches = self._patches
         self._contact_count.zero_()
         self._static_contacts.zero_()
         patches.count.zero_()
         patches.per_body.zero_()
+        self._wake.zero_()
         self._grid.build(positions[:count], max(2.0 * self._max_bound_m, 1e-3))
         shapes, sizes = properties["shapes"], properties["sizes_m"]
         self._pair_anchors, self._spare_anchors = self._spare_anchors, self._pair_anchors
@@ -552,9 +654,11 @@ class RigidSolver:
             dim=count,
             inputs=[self._grid.id, positions, orientations, shapes, sizes, properties["bounds_m"],
                     self._max_bound_m, self._signs, self._overflows, patches,
-                    self._spare_anchors, self._pair_anchors, PAIRS_PER_BODY],
+                    self._spare_anchors, self._pair_anchors, PAIRS_PER_BODY, asleep, self._held,
+                    self._sleep["root"], self._wake],
             device=device,
         )  # fmt: skip
+        self._wake_marked()  # a sleeper an awake body touches wakes before the pairs are solved
         corrections = [self._shift_m, self._spin_rad]
         wp.launch(
             _k.solve_pairs,
@@ -574,7 +678,7 @@ class RigidSolver:
                   self._static_contacts, *self._static_patches, self._static_touch,
                   properties["static_friction"], setup.static_friction,
                   properties["dynamic_friction"], setup.dynamic_friction,
-                  self._static_anchors]  # fmt: skip
+                  self._static_anchors, asleep, self._touched_static]  # fmt: skip
         wp.launch(_k.solve_static, dim=count, inputs=static, device=device)
         wp.launch(_k.recover, dim=count,
                   inputs=[self._displacement, self._rotated_rad, h, *velocities],
@@ -599,6 +703,53 @@ class RigidSolver:
         wp.launch(_k.apply_velocity_corrections, dim=count, inputs=[*kicks, *velocities],
                   device=device)  # fmt: skip
 
+    def _wake_marked(self) -> None:
+        """Wake the islands marked in `_wake`, by their roots (ADR 0033)."""
+        sleep = self._sleep
+        wp.launch(_k.wake_islands, dim=self._count,
+                  inputs=[sleep["asleep"], sleep["root"], self._wake, sleep["timer_s"],
+                          self._state["positions_m"], self._state["orientations"],
+                          sleep["last_position_m"], sleep["last_orientation"]],
+                  device=self._device)  # fmt: skip
+
+    def _wake_fresh(self, start: int, count: int) -> None:
+        """Bodies `start` to `start + count` awake, unquiet, each its own island, their
+        last pose where they are now (ADR 0033)."""
+        sleep = self._sleep
+        sleep["asleep"][start : start + count].zero_()
+        sleep["timer_s"][start : start + count].zero_()
+        roots = wp.array(np.arange(start, start + count, dtype=np.int32), dtype=wp.int32,
+                         device=self._device)  # fmt: skip
+        wp.copy(sleep["root"], roots, dest_offset=start, count=count)
+        for last, now in (("last_position_m", "positions_m"), ("last_orientation", "orientations")):
+            wp.copy(sleep[last], self._state[now], dest_offset=start, src_offset=start,
+                    count=count)  # fmt: skip
+
+    def _sleep_step(self, dt_s: float) -> None:
+        """Once per step, after the substeps: each body's quiet timer (ADR 0033)."""
+        state = [self._state[name] for name, _ in _STATE]
+        sleep = self._sleep
+        count, device = self._count, self._device
+        wp.launch(_k.update_quiet, dim=count,
+                  inputs=[*state, self._properties["bounds_m"], sleep["last_position_m"],
+                          sleep["last_orientation"], dt_s, sleep["timer_s"]],
+                  device=device)  # fmt: skip
+        asleep, root, tally = sleep["asleep"], sleep["root"], self._island_tally
+        wp.launch(_k.island_reset, dim=count, inputs=[asleep, root, *tally], device=device)
+        wp.launch(_k.island_join, dim=self._patches.a.shape[0], inputs=[self._patches, root],
+                  device=device)  # fmt: skip
+        wp.launch(_k.island_compress, dim=count, inputs=[root], device=device)
+        wp.launch(_k.island_tally, dim=count,
+                  inputs=[asleep, sleep["timer_s"], self._touched_static, self._held, root,
+                          *tally],
+                  device=device)  # fmt: skip
+        wp.launch(
+            _k.island_decide,
+            dim=count,
+            inputs=[root, *tally, asleep, self._held, *state[2:]],
+            device=device,
+        )
+
     def _send_status(self) -> None:
         self._status.zero_()
         wp.launch(
@@ -614,6 +765,9 @@ class RigidSolver:
                 inputs=[*(self._state[name] for name, _ in _STATE), self._status],
                 device=self._device,
             )
+            wp.launch(_k.count_sleeping, dim=self._count,
+                      inputs=[self._sleep["asleep"], self._status],
+                      device=self._device)  # fmt: skip
         wp.copy(self._status_host, self._status)
         if self._status_event is not None:
             wp.get_device(self._device).stream.record_event(self._status_event)
@@ -630,6 +784,7 @@ class RigidSolver:
         status = self._status_host.numpy()
         self._diagnostics["contacts"] = int(status[1])
         self._diagnostics["pair_overflows"] = int(status[2])
+        self._diagnostics["sleeping"] = int(status[3])
         if float(status[0]) > 0.0:
             self._frozen = self._dump()
             raise NonFiniteStateError(self._frozen)
@@ -644,6 +799,8 @@ class RigidSolver:
         before = {f"before_{name}": self._before[name].numpy()[:n].copy() for name, _ in _STATE}
         anchors = self._anchor_state(list(self._anchors_before), n)
         before |= {f"before_{key}": value for key, value in anchors.items()}
+        before |= {f"before_sleep_{name}": self._sleep_before[name].numpy()[:n].copy()
+                   for name, _ in _SLEEP}  # fmt: skip
         arrays = {key: np.asarray(value) for key, value in state.items()}
         arrays["gravity_m_per_s2"] = np.asarray(setup.gravity_m_per_s2)
         for field in fields(setup):
