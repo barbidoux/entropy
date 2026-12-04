@@ -9,10 +9,10 @@ import pytest
 import warp as wp
 
 from entropy.solvers.rigid import Body, RigidSetup, RigidSolver, Shape
-from entropy.solvers.rigid import _kernels as _k
 from entropy.solvers.rigid.solver import _BOX_SIGNS
 from entropy.world.maps import Environment
 from entropy.world.sdf import Box, HalfSpace, OpenBox, Solids
+from tests.solvers._rigid_test_kernels import static_reach
 
 GRAVITY = Environment().gravity_m_per_s2
 FLOOR = Solids((HalfSpace((0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),))
@@ -874,53 +874,6 @@ def test_a_stack_resting_on_a_frictionless_slope_stays_stacked(device: str) -> N
     assert abs(float((x[1] - x[0]) @ down)) < 1e-3
 
 
-@wp.kernel
-def _static_reach(
-    starts_m: wp.array(dtype=wp.vec3),
-    centres_m: wp.array(dtype=wp.vec3),
-    orientation: wp.array(dtype=wp.quat),
-    shapes: wp.array(dtype=wp.int32),
-    sizes_m: wp.array(dtype=wp.vec3),
-    bounds_m: wp.array(dtype=float),
-    signs: wp.array(dtype=wp.vec3),
-    box_centres: wp.array(dtype=wp.vec3),
-    box_halves: wp.array(dtype=wp.vec3),
-    tank_lows: wp.array(dtype=wp.vec3),
-    tank_highs: wp.array(dtype=wp.vec3),
-    tank_walls: wp.array(dtype=float),
-    plane_points: wp.array(dtype=wp.vec3),
-    plane_normals: wp.array(dtype=wp.vec3),
-    far: wp.array(dtype=wp.int32),
-    near: wp.array(dtype=wp.int32),
-):
-    """Body i, moving from starts_m[i] to centres_m[i]: whether `_far_from_solids` sets it
-    aside, and whether any of its samples meets a static plane within `TOUCH_M` or its
-    bounding sphere reaches a static box (whose edges it could then touch)."""
-    i = wp.tid()
-    x0 = starts_m[i]
-    x = centres_m[i]
-    q = orientation[i]
-    if _k._far_from_solids(x0, x, bounds_m[i], box_centres, box_halves, tank_lows, tank_highs,
-                           tank_walls, plane_points, plane_normals):  # fmt: skip
-        far[i] = 1
-    candidates = plane_points.shape[0] + box_centres.shape[0] + 6 * tank_lows.shape[0]
-    for k in range(_k._samples(shapes[i], sizes_m[i])):
-        sample = _k._sample(shapes[i], sizes_m[i], k, signs)
-        local = wp.quat_rotate(q, wp.vec3(sample[0], sample[1], sample[2]))
-        for c in range(candidates):
-            plane = _k._plane(c, x0 + local, x + local, sample[3], box_centres, box_halves,
-                              tank_lows, tank_highs, tank_walls, plane_points,
-                              plane_normals)  # fmt: skip
-            n = wp.vec3(plane[0], plane[1], plane[2])
-            if wp.length(n) > 0.0:  # noqa: SIM102 (Warp)
-                if sample[3] + plane[3] - wp.dot(x + local, n) > -_k.TOUCH_M:
-                    near[i] = 1
-    for b in range(box_centres.shape[0]):
-        gap = wp.max(wp.abs(x - box_centres[b]) - box_halves[b], wp.vec3(0.0, 0.0, 0.0))
-        if wp.length(gap) <= bounds_m[i] + _k.TOUCH_M:
-            near[i] = 1
-
-
 def test_bodies_set_aside_from_the_static_solve_touch_nothing(device: str) -> None:
     """A body whose bounding sphere stays clear of every static solid skips its static
     solve (#90: in a pile of 5,000, most bodies touch neither floor nor wall). The test
@@ -958,7 +911,7 @@ def test_bodies_set_aside_from_the_static_solve_touch_nothing(device: str) -> No
     far = wp.zeros(count, dtype=wp.int32, device=device)
     near = wp.zeros(count, dtype=wp.int32, device=device)
 
-    wp.launch(_static_reach, dim=count,
+    wp.launch(static_reach, dim=count,
               inputs=[wp.array(starts, dtype=wp.vec3, device=device),
                       wp.array(centres, dtype=wp.vec3, device=device),
                       wp.array(state["orientations"], dtype=wp.quat, device=device),
